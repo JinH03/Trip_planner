@@ -5768,3 +5768,748 @@ Digest는 특정 이미지 콘텐츠를 식별하는 데 사용하며 재현 가
 
 ---
 
+# Day32 — AWS EC2 Deployment & Automated CI/CD
+
+## 1. 학습 목표
+
+- AWS EC2 기반 백엔드 서버 구축
+- SSH 원격 접속 및 Linux 서버 운영
+- Docker Engine 및 Docker Compose 설치
+- 운영 환경 전용 Docker Compose 구성
+- GHCR 이미지 기반 배포
+- SSH Port Forwarding을 통한 안전한 API 접근
+- Bash 기반 배포 및 롤백 스크립트 구현
+- Build Once 기반 CI 파이프라인 개선
+- 컨테이너 OS 보안 취약점 대응
+- systemd 기반 Pull 방식 CD 자동화
+- Git Push부터 AWS 배포까지 통합 검증
+
+## 2. 기술 스택
+
+| Technology | Purpose |
+|---|---|
+| AWS EC2 | 클라우드 서버 인프라 |
+| Ubuntu 26.04.1 LTS | Linux 서버 운영체제 |
+| SSH | 원격 서버 접속 |
+| Docker Engine 29.10.1 | 컨테이너 실행 |
+| Docker Compose v5.8.1 | 멀티 컨테이너 관리 |
+| FastAPI | 백엔드 API |
+| PostgreSQL 18 | 관계형 데이터베이스 |
+| Redis 7 | 캐싱 및 Rate Limiting |
+| Alembic | 데이터베이스 마이그레이션 |
+| GitHub Actions | CI 파이프라인 |
+| GHCR | 컨테이너 이미지 저장소 |
+| Trivy | 컨테이너 보안 검사 |
+| Bash | 배포 및 롤백 자동화 |
+| systemd | 배포 서비스 및 타이머 관리 |
+
+## 3. AWS EC2 인프라 구축
+
+AWS 시드니 리전에 TripCS 백엔드 서버를 구축했다.
+
+### Infrastructure Configuration
+
+- Instance Name: tripcs-server
+- Region: ap-southeast-2
+- OS: Ubuntu 26.04.1 LTS
+- Architecture: x86_64
+- Storage: EBS
+- Authentication: SSH RSA Key Pair
+- Account Plan: AWS Free Plan
+
+SSH 접속은 개인 IP를 기준으로 제한하도록 구성했으며, FastAPI, PostgreSQL, Redis 포트를 인터넷에 직접 공개하지 않는 구조를 적용했다.
+
+## 4. SSH 개인키 권한 문제 해결
+
+Windows에서 최초 SSH 접속 시 다음 오류가 발생했다.
+
+```text
+WARNING: UNPROTECTED PRIVATE KEY FILE!
+Permissions are too open.
+Permission denied (publickey).
+```
+
+### Root Cause
+
+SSH 개인키 파일에 다른 Windows 사용자 그룹의 접근 권한이 부여되어 OpenSSH가 개인키 사용을 거부했다.
+
+### Solution
+
+Windows icacls 명령어를 사용하여 개인키 파일의 상속 권한과 불필요한 그룹 권한을 제거했다.
+
+현재 사용자에게 필요한 읽기 권한을 부여한 이후 SSH 접속에 성공했다.
+
+### Result
+
+- 개인키 접근 권한 제한
+- SSH 공개키 인증 성공
+- Ubuntu 서버 원격 접속 성공
+
+## 5. Docker 운영 환경 구축
+
+Ubuntu 서버에 Docker Engine과 Docker Compose Plugin을 설치했다.
+
+```bash
+sudo docker --version
+sudo docker compose version
+sudo docker run --rm hello-world
+```
+
+### Verification
+
+```text
+Docker version 29.10.1
+Docker Compose version v5.8.1
+
+Hello from Docker!
+```
+
+Docker 이미지 다운로드 및 컨테이너 실행을 검증했다.
+
+Docker 그룹에 일반 사용자를 추가하지 않고 기존 sudo 권한을 이용하여 Docker 명령을 실행하도록 구성했다.
+
+## 6. 운영용 환경변수 관리
+
+운영 서버에서는 개발 환경과 분리된 .env 파일을 생성했다.
+
+- DOCKER_DB_PASSWORD
+- JWT_SECRET_KEY
+- JWT_ALGORITHM
+- JWT_ACCESS_TOKEN_EXPIRE_MINUTES
+- REDIS_URL
+- GOOGLE_PLACES_API_KEY
+- TRIPCS_IMAGE
+
+OpenSSL을 사용하여 DB 비밀번호와 JWT Secret을 무작위로 생성했다.
+
+```bash
+openssl rand -hex 24
+openssl rand -hex 32
+```
+
+환경변수 파일에 접근 권한을 설정했다.
+
+```bash
+chmod 600 .env
+```
+
+운영 환경의 비밀값은 GitHub 저장소에 게시하지 않는다.
+
+## 7. Production Docker Compose
+
+운영용 Docker Compose에서는 로컬 소스코드를 직접 빌드하지 않고 GHCR에 게시된 이미지를 사용한다.
+
+### Services
+
+| Service | Responsibility |
+|---|---|
+| api | FastAPI 애플리케이션 |
+| db | PostgreSQL 데이터베이스 |
+| redis | 캐시 및 Rate Limiting |
+| migrate | Alembic 마이그레이션 |
+
+### Production Improvements
+
+- Docker 이미지 Digest 기반 배포
+- PostgreSQL 및 Redis 호스트 포트 미공개
+- FastAPI localhost 바인딩
+- 영구 데이터 저장을 위한 Docker Volume
+- Healthcheck 기반 서비스 실행 순서 제어
+- 장기 실행 서비스의 자동 재시작 정책
+- API 및 Migration 컨테이너 Linux Capability 제거
+- no-new-privileges 적용
+
+### API Port Binding
+
+```yaml
+ports:
+  - "127.0.0.1:8000:8000"
+```
+
+### Restart Policy
+
+```yaml
+restart: unless-stopped
+```
+
+Alembic Migration은 일회성 작업이므로 자동 재시작 정책을 적용하지 않았다.
+
+## 8. GHCR 이미지 기반 배포
+
+Day31에서 구축한 GitHub Container Registry를 활용하여 AWS 서버에 백엔드를 배포했다.
+
+```bash
+sudo docker compose pull
+
+sudo docker compose up \
+    -d \
+    --no-build \
+    --wait \
+    --wait-timeout 180
+```
+
+이미지 태그 대신 불변 Digest를 사용하여 실행할 이미지 콘텐츠를 명확하게 지정했다.
+
+```text
+ghcr.io/jinh03/trip_planner@sha256:...
+```
+
+### Deployment Result
+
+| Container | Status |
+|---|---|
+| api | Healthy |
+| db | Healthy |
+| redis | Healthy |
+| migrate | Exited (0) |
+
+## 9. Healthcheck 검증
+
+### Liveness
+
+```bash
+curl -fsS http://127.0.0.1:8000/health/live
+```
+
+```json
+{
+  "status": "ok"
+}
+```
+
+### Readiness
+
+```bash
+curl -fsS http://127.0.0.1:8000/health/ready
+```
+
+```json
+{
+  "status": "ok",
+  "services": {
+    "database": "up",
+    "redis": "up"
+  }
+}
+```
+
+FastAPI 실행뿐만 아니라 PostgreSQL과 Redis 연결 상태까지 검증했다.
+
+## 10. SSH Port Forwarding
+
+FastAPI 포트를 외부에 공개하지 않고 Windows 브라우저에서 AWS 서버의 Swagger UI에 접근하기 위해 SSH 터널링을 사용했다.
+
+```powershell
+ssh -i "$HOME\.ssh\tripcs-key.pem" -N -L 127.0.0.1:8001:127.0.0.1:8000 ubuntu@PUBLIC_IP
+```
+
+### Request Flow
+
+```text
+Windows Browser
+    |
+localhost:8001
+    |
+Encrypted SSH Tunnel
+    |
+AWS EC2 localhost:8000
+    |
+FastAPI
+```
+
+### Verification
+
+- Swagger UI 접속 성공
+- AWS API 원격 접근 성공
+- 추가적인 API 인바운드 포트 개방 불필요
+
+## 11. Bash Deployment Script
+
+AWS 서버에 scripts/deploy.sh를 구현했다.
+
+### Features
+
+- Docker 이미지 주소 형식 검증
+- 신규 이미지 다운로드
+- 이전 이미지 존재 확인
+- Docker Compose 설정 검증
+- 신규 이미지 배포
+- Readiness Healthcheck
+- 성공 시 배포 이미지 Digest 저장
+- 실패 시 이전 API 이미지 복구
+- flock 기반 동시 배포 방지
+
+### Deployment Flow
+
+```text
+Validate Image
+    |
+Acquire Deployment Lock
+    |
+Load Previous Image
+    |
+Pull New Image
+    |
+Validate Compose
+    |
+Deploy New Image
+    |
+Healthcheck
+    |
+Success -> Save New Digest
+Failure -> Rollback
+```
+
+### Bash Error Handling
+
+```bash
+set -euo pipefail
+```
+
+처리되지 않은 명령 실패, 정의되지 않은 변수 사용 및 파이프라인 내부 오류를 감지하도록 구성했다.
+
+### Deployment Lock
+
+```bash
+exec 9>.deploy.lock
+
+if ! flock -n 9; then
+    echo "Another deployment is running."
+    exit 1
+fi
+```
+
+동시에 여러 배포 스크립트가 실행되는 상황을 방지한다.
+
+## 12. Rollback Strategy
+
+신규 이미지 배포에 실패할 경우 이전 API 이미지로 복구하도록 구현했다.
+
+### Rollback Process
+
+1. 기존 이미지 Digest 확보
+2. 신규 이미지 배포
+3. Healthcheck 실패 감지
+4. 이전 API 이미지 복구
+5. Readiness 재검증
+6. 기존 이미지 설정 유지
+7. 배포 실패 종료 코드 반환
+
+롤백이 성공하더라도 신규 배포 자체는 실패했으므로 종료 코드 1을 반환한다.
+
+### Fault Injection Test
+
+테스트용 배포 스크립트를 별도로 생성하고 의도적으로 배포 검증 실패를 발생시켰다.
+
+동일 이미지 기반 장애 시뮬레이션으로 실패 감지 및 롤백 함수 실행을 검증했다.
+
+서로 다른 이미지 버전 사이의 장애 복구와 DB 스키마 복구는 추가 검증이 필요하다.
+
+## 13. Build Once CI Pipeline
+
+기존 CI 파이프라인에서는 보안 검사 이미지와 GHCR 게시 이미지를 각각 빌드했다.
+
+이 방식은 검사한 이미지와 실제 배포되는 이미지의 동일성을 보장하기 어렵다.
+
+### Before
+
+```text
+Build Image A
+    |
+Trivy Scan
+
+Build Image B
+    |
+Push to GHCR
+```
+
+### After
+
+```text
+Python Tests
+    |
+Build Image Once
+    |
+Trivy Security Gate
+    |
+Tag Scanned Image
+    |
+Push Same Image to GHCR
+```
+
+Security와 Publish 작업을 동일 Job으로 통합하여 검사한 로컬 이미지를 재빌드하지 않고 게시하도록 개선했다.
+
+### Image Tags
+
+| Tag | Purpose |
+|---|---|
+| latest | 최신 게시 이미지 |
+| sha-commit | Git 커밋별 이미지 추적 |
+| deploy | 자동 배포 대상 |
+| sha256 Digest | 불변 이미지 콘텐츠 식별 |
+
+GitHub Actions concurrency 설정을 적용하여 동일 브랜치에서 게시 작업이 중복 실행되는 상황을 제한했다.
+
+## 14. Container Security Incident
+
+CI 개선 과정에서 Trivy Security Gate가 새로운 Debian OS 취약점을 발견했다.
+
+### Vulnerability
+
+| Item | Value |
+|---|---|
+| CVE | CVE-2026-124851 |
+| Package | libzstd1 |
+| Severity | HIGH |
+| Installed Version | 1.5.7+dfsg-1 |
+| Fixed Version | 1.5.7+dfsg-1+deb13u1 |
+
+### Incident Flow
+
+```text
+Git Push
+    |
+Python Tests PASSED
+    |
+Docker Build PASSED
+    |
+Trivy Security Gate FAILED
+    |
+GHCR Publication Blocked
+```
+
+보안 검사 실패로 deploy 태그가 게시되지 않았으며 EC2에서도 신규 배포 이미지 다운로드가 실패했다.
+
+### Solution
+
+기존 Dockerfile에 libzstd1 패키지 업데이트를 추가했다.
+
+```dockerfile
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade \
+        zlib1g \
+        libzstd1 \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+### Result
+
+- libzstd1 보안 패치 적용
+- Python 테스트 통과
+- Trivy Security Gate 통과
+- GHCR 이미지 게시 성공
+- AWS 신규 이미지 배포 성공
+
+취약점을 무시하거나 보안 검사 기준을 완화하지 않고 실제 패키지를 업데이트하여 해결했다.
+
+현재 Security Gate는 HIGH 및 CRITICAL 등급 중 수정 가능한 취약점을 차단하도록 설정되어 있다.
+
+보안 검사 통과가 모든 취약점의 부재를 의미하지는 않는다.
+
+## 15. Pull-Based Continuous Deployment
+
+GitHub Actions Runner에서 EC2로 직접 SSH 접속하는 대신 서버가 GHCR의 배포 후보 이미지를 주기적으로 확인하는 Pull 기반 배포 방식을 선택했다.
+
+### Advantages
+
+- GitHub에 AWS SSH 개인키 등록 불필요
+- GitHub Actions Runner의 외부 SSH 접근 불필요
+- 기존 SSH 접근 제한 유지
+- 서버에서 배포 실행 제어 가능
+- 이미지 Digest 기반 버전 관리
+
+### Auto Deployment Script
+
+scripts/auto-deploy.sh
+
+### Features
+
+- GHCR deploy 태그 다운로드
+- 신규 이미지 Digest 확인
+- 현재 배포 이미지와 비교
+- 동일 이미지 배포 생략
+- 신규 이미지 자동 배포
+- 실패한 이미지 Digest 기록
+- 동일 실패 이미지 반복 배포 방지
+- 자동 배포 검사 중복 실행 방지
+
+### Failed Image Tracking
+
+```text
+.failed-image
+```
+
+배포에 실패한 이미지 Digest를 저장하여 같은 실패 이미지의 반복적인 자동 배포를 방지한다.
+
+## 16. systemd Service
+
+자동 배포 스크립트를 systemd 사용자 서비스로 등록했다.
+
+### File
+
+```text
+~/.config/systemd/user/tripcs-deploy.service
+```
+
+### Configuration
+
+```ini
+[Unit]
+Description=TripCS Automatic Docker Deployment
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/ubuntu/tripcs
+ExecStart=/bin/bash /home/ubuntu/tripcs/scripts/auto-deploy.sh
+TimeoutStartSec=900
+UMask=0077
+```
+
+### Troubleshooting
+
+최초 서비스 실행 시 다음 오류가 발생했다.
+
+```text
+Exec format error
+status=203/EXEC
+```
+
+스크립트 파일 형식을 정리하고 ExecStart에서 Bash 인터프리터를 명시하여 해결했다.
+
+### Verification
+
+```text
+Already up to date.
+Finished tripcs-deploy.service.
+```
+
+## 17. systemd Timer
+
+### File
+
+```text
+~/.config/systemd/user/tripcs-deploy.timer
+```
+
+### Configuration
+
+```ini
+[Unit]
+Description=Check TripCS deployment every 60 seconds
+
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+Unit=tripcs-deploy.service
+
+[Install]
+WantedBy=timers.target
+```
+
+자동 배포 서비스가 종료된 후 약 60초 뒤 다시 실행하도록 구성했다.
+
+### Enable Linger
+
+```bash
+sudo loginctl enable-linger ubuntu
+```
+
+SSH 세션 종료 후에도 사용자 systemd 서비스가 유지되도록 설정했다.
+
+### Activation
+
+```bash
+systemctl --user daemon-reload
+
+systemctl --user enable --now tripcs-deploy.timer
+```
+
+### Monitoring
+
+```bash
+systemctl --user list-timers --all --no-pager
+
+journalctl --user -u tripcs-deploy.service -f
+```
+
+## 18. End-to-End CI/CD Architecture
+
+```text
+Developer
+    |
+Git Push
+    |
+GitHub Actions
+    |
+    +-- Python Tests
+    +-- Docker Build Once
+    +-- Trivy Security Gate
+    +-- GHCR Image Publication
+    |
+GitHub Container Registry
+    |
+    | Pull-Based Deployment
+    |
+AWS EC2
+    |
+systemd Timer
+    |
+systemd Service
+    |
+auto-deploy.sh
+    |
+Digest Comparison
+    |
+deploy.sh
+    |
+Docker Compose
+    |
+    +-- Alembic Migration
+    +-- FastAPI
+    +-- PostgreSQL
+    +-- Redis
+    |
+Healthcheck
+    |
+Success / Rollback
+```
+
+## 19. End-to-End Deployment Verification
+
+빈 Git 커밋을 생성하여 애플리케이션 기능 변경 없이 CI/CD 파이프라인을 검증했다.
+
+```bash
+git commit --allow-empty \
+    -m "test: verify end-to-end automatic deployment"
+
+git push origin main
+```
+
+EC2 서버에서 신규 이미지가 자동으로 감지되고 배포되는 것을 확인했다.
+
+### Previous Image
+
+```text
+sha256:0750a4e678c390653e89e0b4d513957ee2f8abcdba3edb6415fd9691ae53c139
+```
+
+### New Image
+
+```text
+sha256:6ef18f16997c704db03e0781d1f6a27cca7a8ab0b6f8cec79ef5323f69365ce8
+```
+
+### Deployed Revision
+
+```text
+25832ff6c0794579b1ade8297c4c3b4fb104747e
+```
+
+### Final Container Status
+
+| Service | Result |
+|---|---|
+| FastAPI | Healthy |
+| PostgreSQL | Healthy |
+| Redis | Healthy |
+| Migration | Exited (0) |
+| Readiness | OK |
+| Deployment Digest | Updated |
+| Automatic Image Detection | PASSED |
+| Automatic Deployment | Verified |
+
+API와 Migration 컨테이너가 신규 이미지로 교체되었으며 기존 PostgreSQL 및 Redis 컨테이너는 유지되었다.
+
+## 20. Project Structure
+
+### Local Repository
+
+```text
+trip_planner/
+├── backend/
+├── alembic/
+├── tests/
+├── scripts/
+├── .github/
+│   └── workflows/
+│       ├── test.yml
+│       ├── security.yml
+│       └── publish.yml
+├── Dockerfile
+├── compose.yaml
+├── compose.ghcr.yaml
+├── requirements.txt
+└── README_Day32.md
+```
+
+### AWS Server
+
+```text
+/home/ubuntu/tripcs/
+├── .env
+├── compose.yaml
+└── scripts/
+    ├── deploy.sh
+    └── auto-deploy.sh
+```
+
+### systemd Configuration
+
+```text
+~/.config/systemd/user/
+├── tripcs-deploy.service
+└── tripcs-deploy.timer
+```
+
+## 21. AWS Cost Management
+
+AWS 무료 플랜 및 크레딧 상태를 확인했다.
+
+2026년 11월 28일 콘솔 표시 기준:
+
+- Remaining Credit: $100
+- Remaining Period: 181 days
+- Expiration Date: May 28, 2027
+- Total EC2 Instances: 1
+- Running EC2 Instances: 0
+- EBS Volumes: 1
+- Elastic IP Addresses: 0
+
+실습하지 않는 동안 EC2를 중지하여 불필요한 컴퓨팅 비용을 줄이는 전략을 적용한다.
+
+EC2 중지 이후에도 EBS 스토리지 비용이 발생할 수 있으며 재시작 시 퍼블릭 IPv4 주소가 변경될 수 있다.
+
+AWS Budgets 비용 알림 설정은 추가 작업으로 남겨 두었다.
+
+## 22. Limitations & Future Improvements
+
+현재 구현은 단일 EC2 서버를 기반으로 한 학습 및 포트폴리오용 배포 환경이다.
+
+향후 개선 사항:
+
+- Nginx Reverse Proxy
+- 도메인 연결
+- HTTPS 및 TLS 인증서
+- 운영 환경 CORS 설정
+- 외부 API 및 OAuth 운영 환경 설정
+- PostgreSQL 백업 및 복구
+- Backward-Compatible Database Migration
+- 실제 서로 다른 이미지 버전 간 롤백 테스트
+- 무중단 배포
+- 컨테이너 이미지 서명 검증
+- 배포 실패 알림
+- 자동 배포 스크립트의 권한 및 오류 처리 강화
+- PostgreSQL 및 Redis 이미지 보안 검사
+- AWS Budgets 비용 알림
+- 서버 중지 및 재시작 이후 자동 복구 검증
+- 서버 배포 설정의 Git 버전 관리
+
+## 23. What I Learned
+
+Day32에서는 단순히 애플리케이션을 개발하는 것에서 나아가 실제 클라우드 서버에 배포하고 운영하는 과정을 경험했다.
+
+특히 CI에서 발생한 새로운 OS 취약점을 분석하고 보안 패치를 적용하면서 DevSecOps 파이프라인의 중요성을 이해했다.
+
+또한 Docker 이미지 Digest, Healthcheck, Rollback, systemd Timer를 활용하여 재현 가능하고 자동화된 배포 환경을 구축했다.
+
