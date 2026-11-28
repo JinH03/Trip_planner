@@ -6,8 +6,11 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+# OS security patches
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends --only-upgrade zlib1g \
+    && apt-get install -y --no-install-recommends --only-upgrade \
+        zlib1g \
+        libzstd1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
