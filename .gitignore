@@ -8,3 +8,9 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+# DuckDNS credentials
+.duckdns.env
+
+# Environment backups
+.env.*.bak
