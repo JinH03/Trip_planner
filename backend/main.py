@@ -1,4 +1,4 @@
-
+from backend.cors import configure_cors
 from fastapi import FastAPI
 
 from backend.database import engine
@@ -21,6 +21,8 @@ configure_logging()
 app = FastAPI()
 
 app.add_middleware(RequestLoggingMiddleware)
+
+configure_cors(app)
 
 app.include_router(users_router)
 app.include_router(auth_router)
