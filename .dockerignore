@@ -33,3 +33,5 @@ __pycache__/
 # IDE settings
 .vscode/
 .idea/
+# Frontend excluded from backend Docker image
+frontend/

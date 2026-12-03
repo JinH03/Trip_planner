@@ -14,3 +14,10 @@ __pycache__/
 
 # Environment backups
 .env.*.bak
+# Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.env*
+!frontend/.env.example
+frontend/*.tsbuildinfo
