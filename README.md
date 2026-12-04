@@ -6513,3 +6513,4566 @@ Day32에서는 단순히 애플리케이션을 개발하는 것에서 나아가 
 
 또한 Docker 이미지 Digest, Healthcheck, Rollback, systemd Timer를 활용하여 재현 가능하고 자동화된 배포 환경을 구축했다.
 
+# Day33 — Nginx Reverse Proxy, DNS & DDNS Automation
+
+## 1. 학습 목표
+
+- AWS EC2 재시작 이후 서비스 자동 복구 검증
+- Nginx 설치 및 서비스 구성
+- Reverse Proxy 아키텍처 구축
+- AWS Security Group HTTP 접근 제어
+- Proxy Header 설정
+- Uvicorn Trusted Proxy 설정
+- 실제 클라이언트 IP 인식 문제 해결
+- IP Spoofing 방지 테스트
+- DuckDNS 무료 도메인 연결
+- DNS 및 DDNS 개념 이해
+- Bash 기반 DDNS 자동 갱신 스크립트 구현
+- systemd 기반 DDNS 자동화
+- Nginx Virtual Host 및 Host Filtering 구현
+- HTTPS 적용을 위한 인프라 준비
+
+## 2. 기술 스택
+
+| Technology | Purpose |
+|---|---|
+| AWS EC2 | 클라우드 인프라 |
+| Ubuntu 26.04.1 LTS | 서버 운영체제 |
+| Nginx 1.28.3 | Reverse Proxy |
+| FastAPI | REST API 서버 |
+| Uvicorn | ASGI 서버 |
+| PostgreSQL | 관계형 데이터베이스 |
+| Redis | 캐싱 및 Rate Limiting |
+| Docker Compose | 컨테이너 관리 |
+| DuckDNS | 무료 Dynamic DNS |
+| Bash | 서버 자동화 스크립트 |
+| systemd | 서비스 및 타이머 관리 |
+| GitHub Actions | CI 파이프라인 |
+| GHCR | 컨테이너 이미지 저장소 |
+
+## 3. AWS EC2 자동 복구 검증
+
+Day32 실습 종료 이후 중지했던 EC2 인스턴스를 다시 시작했다.
+
+EC2 재시작 이후 변경된 퍼블릭 IPv4 주소를 확인하고 SSH를 통해 접속했다.
+
+### SSH Connection
+
+```powershell
+$serverIp = Read-Host "EC2 퍼블릭 IPv4 주소 입력"
+
+ssh -i "$HOME\.ssh\tripcs-key.pem" "ubuntu@$serverIp"
+```
+
+### Application Healthcheck
+
+```bash
+curl -fsS http://127.0.0.1:8000/health/live
+
+curl -fsS http://127.0.0.1:8000/health/ready
+```
+
+### Result
+
+```json
+{
+  "status": "ok",
+  "services": {
+    "database": "up",
+    "redis": "up"
+  }
+}
+```
+
+Docker 컨테이너의 자동 재시작 정책과 systemd 사용자 서비스 설정을 통해 EC2 재시작 이후에도 백엔드 및 자동 배포 타이머가 정상적으로 복구되는 것을 확인했다.
+
+## 4. Nginx 설치
+
+Ubuntu 호스트에 Nginx를 직접 설치했다.
+
+```bash
+sudo apt update
+
+sudo apt install -y nginx
+```
+
+### Enable Nginx
+
+```bash
+sudo systemctl enable --now nginx
+```
+
+### Verification
+
+```bash
+nginx -v
+
+sudo systemctl is-active nginx
+
+curl -I http://127.0.0.1
+```
+
+### Result
+
+```text
+nginx version: nginx/1.28.3 (Ubuntu)
+active
+HTTP/1.1 200 OK
+```
+
+서버 재시작 이후에도 Nginx가 자동 실행되도록 설정했다.
+
+## 5. Reverse Proxy Architecture
+
+기존 Day32에서는 SSH Port Forwarding을 통해서만 FastAPI에 접근했다.
+
+Day33에서는 Nginx를 외부 요청의 진입점으로 구성했다.
+
+### Before
+
+```text
+Developer
+    |
+SSH Tunnel :22
+    |
+FastAPI :8000
+    |
+PostgreSQL / Redis
+```
+
+### After
+
+```text
+Client
+    |
+HTTP :80
+    |
+AWS Security Group
+    |
+Nginx Reverse Proxy
+    |
+FastAPI :8000
+    |
+PostgreSQL / Redis
+```
+
+FastAPI의 호스트 포트는 기존과 동일하게 localhost에 바인딩하여 인터넷에 직접 공개하지 않는다.
+
+```yaml
+ports:
+  - "127.0.0.1:8000:8000"
+```
+
+### Advantages
+
+- 백엔드 서버 직접 노출 방지
+- 외부 요청 진입점 관리
+- 도메인 기반 요청 처리
+- Proxy Header 설정
+- 접근 로그 및 오류 로그 관리
+- HTTPS 적용 기반 확보
+
+## 6. Nginx Configuration Management
+
+Ubuntu의 Nginx 설정 관리 구조를 활용했다.
+
+```text
+/etc/nginx/
+├── nginx.conf
+├── sites-available/
+│   ├── default
+│   └── tripcs.conf
+└── sites-enabled/
+    └── tripcs.conf
+```
+
+sites-available에는 설정 파일을 보관하고, sites-enabled에는 활성화할 설정 파일의 심볼릭 링크를 생성했다.
+
+```bash
+sudo ln -s \
+    /etc/nginx/sites-available/tripcs.conf \
+    /etc/nginx/sites-enabled/tripcs.conf
+```
+
+기존 기본 사이트 설정은 비활성화했다.
+
+```bash
+sudo unlink /etc/nginx/sites-enabled/default
+```
+
+원본 기본 설정 파일은 유지했다.
+
+## 7. Production Nginx Configuration
+
+최종적으로 TripCS 도메인 전용 가상 서버와 기본 요청 차단 서버를 구성했다.
+
+File:
+
+/etc/nginx/sites-available/tripcs.conf
+
+```nginx
+server {
+    listen 80 default_server;
+
+    server_name _;
+    server_tokens off;
+
+    return 444;
+}
+
+server {
+    listen 80;
+
+    server_name tripcs.duckdns.org;
+
+    server_tokens off;
+
+    client_max_body_size 10M;
+
+    access_log /var/log/nginx/tripcs-access.log;
+    error_log /var/log/nginx/tripcs-error.log;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 60s;
+    }
+}
+```
+
+## 8. Nginx Configuration Details
+
+### Reverse Proxy
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8000;
+}
+```
+
+Nginx로 전달된 HTTP 요청을 내부 FastAPI 서버로 전달한다.
+
+### Proxy Headers
+
+| Header | Responsibility |
+|---|---|
+| Host | 요청 대상 호스트 정보 |
+| X-Real-IP | 직접 연결된 클라이언트 IP |
+| X-Forwarded-For | 백엔드에 전달할 클라이언트 IP |
+| X-Forwarded-Proto | 원래 요청의 프로토콜 |
+
+### Security and Timeout
+
+| Configuration | Purpose |
+|---|---|
+| server_tokens off | Nginx 버전 정보 노출 제한 |
+| client_max_body_size 10M | 요청 본문 크기 제한 |
+| proxy_connect_timeout 5s | 백엔드 연결 시간 제한 |
+| proxy_send_timeout 60s | 백엔드 요청 전송 타임아웃 |
+| proxy_read_timeout 60s | 백엔드 응답 읽기 타임아웃 |
+
+요청 크기와 타임아웃은 학습용 초기 운영 기준으로 설정했다.
+
+proxy_read_timeout과 proxy_send_timeout은 전체 요청 처리 시간의 절대적인 상한이 아니라 연속된 읽기 또는 쓰기 작업 사이의 시간 제한이다.
+
+## 9. Configuration Validation and Reload
+
+Nginx 설정을 변경한 이후 문법 검사를 수행했다.
+
+```bash
+sudo nginx -t
+```
+
+검사에 성공한 경우에만 새로운 설정을 반영했다.
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+### Result
+
+```text
+nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+```
+
+서비스 전체를 재시작하는 대신 reload를 사용하여 기존 연결에 대한 영향을 최소화하면서 설정을 반영했다.
+
+## 10. AWS Security Group
+
+HTTPS 적용 전까지 HTTP 접근을 개인 IP로 제한했다.
+
+### Inbound Rules
+
+| Type | Port | Source |
+|---|---|---|
+| SSH | 22 | My IP |
+| HTTP | 80 | My IP |
+
+FastAPI, PostgreSQL, Redis 포트는 외부에 직접 공개하지 않았다.
+
+| Service | Port | Public Access |
+|---|---|---|
+| FastAPI | 8000 | Blocked |
+| PostgreSQL | 5432 | Blocked |
+| Redis | 6379 | Blocked |
+| HTTPS | 443 | Not configured yet |
+
+현재 HTTP 접근은 개발 및 검증 목적으로만 허용하며 로그인 정보, JWT 및 개인정보를 HTTP로 전송하지 않는다.
+
+## 11. External API Verification
+
+Windows PowerShell에서 EC2의 Nginx에 직접 HTTP 요청을 전송했다.
+
+```powershell
+Test-NetConnection -ComputerName $serverIp -Port 80
+
+curl.exe "http://$serverIp/health/live"
+
+curl.exe "http://$serverIp/health/ready"
+```
+
+브라우저를 통해 Swagger UI에도 접근했다.
+
+```powershell
+Start-Process "http://$serverIp/docs"
+```
+
+### Result
+
+- HTTP 접근 성공
+- FastAPI Liveness 응답 성공
+- PostgreSQL 및 Redis Readiness 응답 성공
+- Swagger UI 접근 성공
+- SSH 터널링 없이 원격 API 접근 성공
+
+이후 도메인 전용 Nginx 설정으로 변경하면서 일반적인 IP 주소 직접 접근은 기본 서버에서 차단하도록 개선했다.
+
+## 12. Incident — Incorrect Client IP
+
+Nginx Reverse Proxy 연결 이후 FastAPI에서 실제 사용자 IP 대신 Docker Gateway IP를 인식하는 문제가 발생했다.
+
+### Application Log
+
+```text
+INFO: 172.18.0.1:53044 - "GET /docs HTTP/1.1" 200 OK
+
+INFO: 172.18.0.1:53054 - "GET /openapi.json HTTP/1.1" 200 OK
+```
+
+Docker Gateway를 확인했다.
+
+```bash
+sudo docker inspect tripcs-api-1 \
+    --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
+```
+
+### Result
+
+```text
+172.18.0.1
+```
+
+### Root Cause
+
+Nginx가 Proxy Header를 전달하더라도 Uvicorn에서 Docker Gateway를 신뢰할 프록시로 설정하지 않으면 실제 연결 상대의 IP를 클라이언트 IP로 사용한다.
+
+### Potential Impact
+
+- 서로 다른 사용자를 동일 IP로 인식
+- IP 기반 Rate Limiting 정확도 저하
+- 클라이언트 접근 로그 정확도 저하
+- 보안 사고 분석의 어려움
+
+## 13. Uvicorn Trusted Proxy Configuration
+
+운영 서버의 .env 파일에 신뢰할 프록시 IP를 추가했다.
+
+```dotenv
+FORWARDED_ALLOW_IPS=127.0.0.1,172.18.0.1
+```
+
+모든 IP를 신뢰하는 wildcard 설정은 사용하지 않았다.
+
+### Pause Automatic Deployment
+
+환경변수 변경 과정에서 자동 배포와 충돌하지 않도록 타이머를 일시 중지했다.
+
+```bash
+systemctl --user stop tripcs-deploy.timer
+
+systemctl --user is-active tripcs-deploy.service
+```
+
+배포 서비스가 inactive 상태인지 확인했다.
+
+### Recreate API Container
+
+환경변수 변경 사항을 반영하기 위해 API 컨테이너만 재생성했다.
+
+```bash
+sudo docker compose config --quiet
+
+sudo docker compose up -d \
+    --no-build \
+    --no-deps \
+    --force-recreate \
+    --wait \
+    --wait-timeout 180 \
+    api
+```
+
+PostgreSQL, Redis, Migration 컨테이너는 재생성하지 않았다.
+
+### Verification
+
+```bash
+sudo docker compose exec -T api \
+    printenv FORWARDED_ALLOW_IPS
+```
+
+```text
+127.0.0.1,172.18.0.1
+```
+
+API 컨테이너가 Healthy 상태로 복구되었으며 Readiness 검사에도 성공했다.
+
+### Resume Automatic Deployment
+
+```bash
+systemctl --user start tripcs-deploy.timer
+```
+
+## 14. IP Spoofing Prevention
+
+외부 클라이언트가 임의의 X-Forwarded-For 헤더를 전달하더라도 해당 값을 그대로 신뢰하지 않도록 설정했다.
+
+```nginx
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+현재 아키텍처에서 Nginx는 외부 요청을 직접 받는 첫 번째 Reverse Proxy이므로 수신된 X-Forwarded-For 값을 실제 연결 IP로 덮어쓴다.
+
+### Normal Request
+
+```powershell
+$domain = "tripcs.duckdns.org"
+
+curl.exe "http://$domain/health/live?test=real-ip"
+```
+
+### Spoofed Request
+
+```powershell
+curl.exe -H "X-Forwarded-For: 1.2.3.4" `
+    "http://$domain/health/live?test=spoofed-ip"
+```
+
+### Application Log Verification
+
+```bash
+sudo docker compose logs --tail=100 api | grep 'test='
+```
+
+### Result
+
+개인 IP를 마스킹하여 기록했다.
+
+```text
+INFO: CLIENT_IP:0 - "GET /health/live?test=real-ip HTTP/1.1" 200 OK
+
+INFO: CLIENT_IP:0 - "GET /health/live?test=spoofed-ip HTTP/1.1" 200 OK
+```
+
+| Test | Result |
+|---|---|
+| 실제 클라이언트 IP 전달 | PASSED |
+| 위조 IP 헤더 무시 | PASSED |
+| 정상 요청 응답 | HTTP 200 |
+| 위조 헤더 요청 응답 | HTTP 200 |
+
+두 요청에서 동일한 실제 클라이언트 IP를 인식했으며 위조된 IP는 반영되지 않았다.
+
+현재 Nginx를 통과하는 HTTP 요청 경로에서 IP 헤더 위조 방지를 검증했다.
+
+IP 기반 Rate Limiting의 실제 제한 횟수 검증은 추가 작업으로 남겨 두었다.
+
+## 15. DNS & DDNS
+
+일반 DNS는 도메인 이름을 IP 주소 등의 DNS 레코드와 연결하는 시스템이다.
+
+EC2의 자동 할당 퍼블릭 IPv4 주소는 인스턴스를 중지했다가 시작하면 변경될 수 있다.
+
+이 문제를 해결하기 위해 Dynamic DNS 서비스를 적용했다.
+
+### Selected Solution
+
+DuckDNS
+
+### Domain
+
+```text
+tripcs.duckdns.org
+```
+
+별도의 유료 도메인 구매나 Elastic IP 할당 없이 도메인 기반 접근 구조를 구축했다.
+
+## 16. Incident — DNS Resolution Failure
+
+초기 Windows DNS 조회 과정에서 다음과 같이 불필요한 DNS 접미사가 추가되는 문제가 발생했다.
+
+```text
+tripcs.duckdns.org.skbroadband
+```
+
+조회된 IP 주소가 EC2의 퍼블릭 IPv4 주소와 일치하지 않았다.
+
+### Troubleshooting
+
+완전한 도메인 이름을 지정하고 외부 DNS Resolver를 이용한 조회 방법을 사용했다.
+
+```powershell
+ipconfig /flushdns
+
+nslookup tripcs.duckdns.org. 8.8.8.8
+
+nslookup tripcs.duckdns.org. 1.1.1.1
+```
+
+DuckDNS 관리 페이지에서 EC2의 퍼블릭 IPv4 등록 상태도 확인했다.
+
+최종적으로 도메인을 통한 FastAPI Swagger UI 접근에 성공했다.
+
+초기 문제는 DNS 레코드 등록 및 조회 상태를 확인하여 해결했으며, 개별 DNS 캐시와 접미사 동작이 실패에 미친 정확한 영향은 별도로 확정하지 않았다.
+
+## 17. DuckDNS Credential Management
+
+DuckDNS 인증 정보를 애플리케이션 환경변수와 분리했다.
+
+File:
+
+/home/ubuntu/tripcs/.duckdns.env
+
+```dotenv
+DUCKDNS_DOMAIN=tripcs
+DUCKDNS_TOKEN=YOUR_SECRET_TOKEN
+```
+
+### File Permission
+
+```bash
+chmod 600 .duckdns.env
+
+ls -l .duckdns.env
+```
+
+### Result
+
+```text
+-rw------- 1 ubuntu ubuntu ... .duckdns.env
+```
+
+DuckDNS 인증 파일을 소유자만 읽고 수정할 수 있도록 제한했다.
+
+토큰을 애플리케이션 컨테이너에 전달할 필요가 없으므로 기존 .env 파일과 분리했다.
+
+토큰이 외부에 노출될 경우 DNS 레코드가 변경될 수 있으므로 재발급 및 기존 토큰 폐기 절차가 필요하다.
+
+실습 중 스크린샷에 노출된 토큰의 재발급 여부는 최종 확인이 필요하다.
+
+### Recommended Git Ignore Rules
+
+```gitignore
+# DuckDNS credentials
+.duckdns.env
+
+# Environment backups
+.env.*.bak
+```
+
+실제 비밀값 파일은 GitHub에 게시하지 않는다.
+
+## 18. DDNS Update Script
+
+EC2의 퍼블릭 IPv4 주소가 변경되더라도 DuckDNS 레코드를 자동 갱신하도록 Bash 스크립트를 작성했다.
+
+File:
+
+scripts/update-ddns.sh
+
+```bash
+#!/usr/bin/env bash
+
+set -euo pipefail
+umask 077
+
+cd /home/ubuntu/tripcs
+
+source .duckdns.env
+
+: "${DUCKDNS_DOMAIN:?Domain required}"
+: "${DUCKDNS_TOKEN:?Token required}"
+
+echo "[DDNS] Updating ${DUCKDNS_DOMAIN}.duckdns.org..."
+
+if ! RESULT=$(curl -4 -fsS \
+    --connect-timeout 10 \
+    --max-time 30 \
+    --config - <<CURL_CONFIG
+url = "https://www.duckdns.org/update?domains=${DUCKDNS_DOMAIN}&token=${DUCKDNS_TOKEN}&ip="
+CURL_CONFIG
+); then
+    echo "[DDNS] Request FAILED"
+    exit 1
+fi
+
+if [[ "$RESULT" == "OK" ]]; then
+    echo "[DDNS] Update PASSED"
+else
+    echo "[DDNS] Update FAILED"
+    exit 1
+fi
+```
+
+### Features
+
+- 별도 인증 파일 사용
+- 필수 환경변수 검증
+- IPv4 기반 API 요청
+- 퍼블릭 IP 자동 감지
+- 연결 및 요청 시간 제한
+- 네트워크 요청 실패 처리
+- DuckDNS API 응답 검증
+- 실패 시 종료 코드 1 반환
+- 일반 로그에 인증 토큰 출력 방지
+- curl 표준 입력을 통한 토큰 전달
+
+### Manual Execution
+
+```bash
+chmod 700 scripts/update-ddns.sh
+
+./scripts/update-ddns.sh
+```
+
+### Result
+
+```text
+[DDNS] Updating tripcs.duckdns.org...
+[DDNS] Update PASSED
+```
+
+## 19. systemd DDNS Service
+
+DDNS 갱신 스크립트를 systemd 사용자 서비스로 등록했다.
+
+File:
+
+~/.config/systemd/user/tripcs-ddns.service
+
+```ini
+[Unit]
+Description=TripCS DuckDNS IP Update
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/ubuntu/tripcs
+ExecStart=/bin/bash /home/ubuntu/tripcs/scripts/update-ddns.sh
+TimeoutStartSec=60
+UMask=0077
+```
+
+### Responsibilities
+
+- DDNS 스크립트 실행
+- 일회성 작업 관리
+- 실행 시간 제한
+- 성공 및 실패 상태 관리
+- journalctl 로그 관리
+
+## 20. systemd DDNS Timer
+
+File:
+
+~/.config/systemd/user/tripcs-ddns.timer
+
+```ini
+[Unit]
+Description=Update TripCS DuckDNS every 5 minutes
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=5min
+AccuracySec=1s
+Unit=tripcs-ddns.service
+
+[Install]
+WantedBy=timers.target
+```
+
+### Timer Configuration
+
+| Option | Purpose |
+|---|---|
+| OnBootSec=30s | 시스템 부팅 이후 최초 실행 기준 |
+| OnUnitInactiveSec=5min | 이전 서비스 종료 후 5분 뒤 실행 |
+| AccuracySec=1s | 타이머 실행 정밀도 |
+| Unit | 실행할 DDNS 서비스 지정 |
+
+### Activation
+
+```bash
+systemctl --user daemon-reload
+
+systemctl --user enable --now tripcs-ddns.timer
+
+systemctl --user start tripcs-ddns.service
+```
+
+### Monitoring
+
+```bash
+systemctl --user list-timers --all --no-pager
+
+journalctl --user -u tripcs-ddns.service -n 20 --no-pager
+```
+
+### Result
+
+```text
+Starting tripcs-ddns.service
+
+[DDNS] Updating tripcs.duckdns.org...
+
+[DDNS] Update PASSED
+
+Finished tripcs-ddns.service
+```
+
+Day32에서 구성한 systemd Linger 설정을 활용하여 SSH 연결 종료와 독립적인 사용자 서비스 운영 기반을 확보했다.
+
+## 21. Dual Automation Architecture
+
+EC2에서 두 개의 독립적인 자동화 시스템을 운영하도록 구성했다.
+
+| Timer | Interval | Responsibility |
+|---|---|---|
+| tripcs-deploy.timer | 60 seconds | GHCR 신규 이미지 자동 배포 |
+| tripcs-ddns.timer | 5 minutes | DuckDNS IP 자동 갱신 |
+
+```text
+AWS EC2
+    |
+systemd User Manager
+    |
+    +-- Deployment Timer
+    |       |
+    |       auto-deploy.sh
+    |       |
+    |       GHCR
+    |
+    +-- DDNS Timer
+            |
+            update-ddns.sh
+            |
+            DuckDNS API
+```
+
+자동 배포와 IP 갱신을 별도 서비스로 분리하여 각각 독립적으로 실행하도록 설계했다.
+
+DDNS 서비스 최초 실행과 타이머 활성화는 검증했으며, 반복 실행 및 실제 IP 변경 이후 갱신 여부는 추가 검증이 필요하다.
+
+## 22. Virtual Host & Host Filtering
+
+Nginx가 모든 Host 요청을 FastAPI로 전달하지 않도록 도메인 전용 가상 서버를 구성했다.
+
+```nginx
+server {
+    listen 80 default_server;
+
+    server_name _;
+    server_tokens off;
+
+    return 444;
+}
+```
+
+정상 도메인은 별도의 server 블록에서 처리한다.
+
+```nginx
+server_name tripcs.duckdns.org;
+```
+
+Nginx는 요청의 Host 정보와 server_name을 비교하여 적절한 가상 서버를 선택한다.
+
+등록되지 않은 Host 요청은 기본 서버에서 연결을 종료한다.
+
+Host Filtering은 사용자 인증이나 방화벽을 대체하지 않는다.
+
+## 23. Host Filtering Verification
+
+### Valid Host
+
+```bash
+curl -fsS \
+    -H "Host: tripcs.duckdns.org" \
+    http://127.0.0.1/health/ready
+```
+
+### Result
+
+```json
+{
+  "status": "ok",
+  "services": {
+    "database": "up",
+    "redis": "up"
+  }
+}
+```
+
+### Invalid Host
+
+```bash
+curl -v \
+    -H "Host: invalid.example.com" \
+    http://127.0.0.1/health/ready
+```
+
+### Result
+
+```text
+curl: (52) Empty reply from server
+```
+
+Nginx의 비표준 return 444 동작에 의해 HTTP 응답 없이 연결이 종료되었다.
+
+정상 도메인 요청만 FastAPI로 전달되는 것을 검증했다.
+
+## 24. Logging and Monitoring
+
+### Nginx Access Log
+
+```bash
+sudo tail -n 20 /var/log/nginx/tripcs-access.log
+```
+
+### Nginx Error Log
+
+```bash
+sudo tail -n 20 /var/log/nginx/tripcs-error.log
+```
+
+### FastAPI Application Log
+
+```bash
+sudo docker compose logs --tail=100 api
+```
+
+### Deployment Log
+
+```bash
+journalctl --user -u tripcs-deploy.service -n 20 --no-pager
+```
+
+### DDNS Log
+
+```bash
+journalctl --user -u tripcs-ddns.service -n 20 --no-pager
+```
+
+Nginx, FastAPI, CI/CD, DDNS 로그를 구분하여 장애 발생 위치를 파악할 수 있도록 구성했다.
+
+## 25. Final Architecture
+
+```text
+Client / Future Next.js Frontend
+    |
+tripcs.duckdns.org
+    |
+DuckDNS
+    |
+AWS EC2 Public IPv4
+    |
+AWS Security Group
+    |
+    +-- SSH :22 (My IP)
+    +-- HTTP :80 (My IP)
+    |
+Nginx Reverse Proxy
+    |
+    +-- Virtual Host
+    +-- Host Filtering
+    +-- Proxy Headers
+    +-- IP Spoofing Prevention
+    +-- Access / Error Logs
+    |
+FastAPI / Uvicorn
+127.0.0.1:8000 (Host Binding)
+    |
+    +-- PostgreSQL
+    +-- Redis
+
+Background Automation
+    |
+    +-- systemd Deployment Timer
+    |       |
+    |       GHCR Image Deployment
+    |
+    +-- systemd DDNS Timer
+            |
+            DuckDNS IP Update
+```
+
+## 26. Server Directory Structure
+
+```text
+/home/ubuntu/tripcs/
+├── .env
+├── .duckdns.env
+├── compose.yaml
+└── scripts/
+    ├── deploy.sh
+    ├── auto-deploy.sh
+    └── update-ddns.sh
+
+/etc/nginx/
+├── sites-available/
+│   ├── default
+│   ├── tripcs.conf
+│   └── tripcs.conf.day33.bak
+└── sites-enabled/
+    └── tripcs.conf
+
+~/.config/systemd/user/
+├── tripcs-deploy.service
+├── tripcs-deploy.timer
+├── tripcs-ddns.service
+└── tripcs-ddns.timer
+```
+
+위 구조는 AWS 서버에서 구성한 주요 파일을 나타낸다.
+
+서버 전용 설정 파일과 스크립트의 Git 버전 관리는 추가 작업으로 남겨 두었다.
+
+## 27. Final Verification
+
+| Test | Result |
+|---|---|
+| EC2 Restart Recovery | PASSED |
+| FastAPI Liveness | PASSED |
+| PostgreSQL Readiness | PASSED |
+| Redis Readiness | PASSED |
+| Deployment Timer Recovery | PASSED |
+| Nginx Installation | PASSED |
+| Reverse Proxy | PASSED |
+| External HTTP Access | PASSED |
+| DuckDNS Domain Access | PASSED |
+| Uvicorn Trusted Proxy | PASSED |
+| Real Client IP | PASSED |
+| X-Forwarded-For Spoofing Test | PASSED |
+| Valid Host Request | PASSED |
+| Invalid Host Blocking | PASSED |
+| DDNS Manual Update | PASSED |
+| DDNS systemd Service | PASSED |
+| DDNS Timer Activation | PASSED |
+| Secret File Permission | PASSED |
+| DDNS Repeated Execution | Pending |
+| DDNS After EC2 IP Change | Pending |
+
+## 28. Limitations & Future Improvements
+
+- HTTPS 및 TLS 인증서 적용
+- HTTP to HTTPS Redirect
+- TLS 인증서 자동 갱신
+- 운영 환경 CORS 설정
+- 외부 OAuth 및 이메일 서비스 운영 설정
+- Docker Gateway IP 변경 대응
+- Reverse Proxy 환경에서 실제 Rate Limiting 검증
+- DuckDNS 노출 토큰 재발급 확인
+- DDNS 반복 실행 및 실제 IP 변경 테스트
+- AWS Budgets 비용 알림
+- 서버 설정 파일 및 자동화 스크립트 Git 버전 관리
+- Nginx 로그 보관 정책 검증
+- 단일 EC2 서버의 장애 대응 개선
+
+현재 HTTP 접근은 개인 IP로 제한되어 있으며 전체 인터넷에 공개된 운영 서비스는 아니다.
+
+# Day34 — HTTPS, TLS Certificate & CORS Security
+
+## 1. 학습 목표
+
+- EC2 재시작 이후 서비스 자동 복구 검증
+- DDNS 실제 IP 변경 대응 검증
+- HTTP와 HTTPS의 차이 이해
+- TLS Termination 아키텍처 이해
+- Certbot 설치 및 Let's Encrypt 인증서 발급
+- ACME HTTP-01 Webroot 인증
+- AWS Security Group 접근 제어
+- Nginx HTTPS Reverse Proxy 구성
+- HTTP to HTTPS Redirect
+- TLS 인증서 자동 갱신 구성
+- FastAPI CORSMiddleware 구현
+- CORS Preflight 및 Origin 검증
+- 환경변수 기반 CORS 정책 관리
+- pytest 회귀 테스트
+- GitHub CI/CD 배포 준비
+
+## 2. 기술 스택
+
+| Technology | Purpose |
+|---|---|
+| AWS EC2 | 클라우드 서버 |
+| Ubuntu 26.04.1 LTS | 운영체제 |
+| Nginx | Reverse Proxy 및 TLS Termination |
+| Let's Encrypt | 무료 TLS 인증서 발급 |
+| Certbot 5.10.0 | 인증서 발급 및 갱신 |
+| ACME | 인증서 관리 자동화 프로토콜 |
+| DuckDNS | Dynamic DNS |
+| FastAPI | REST API |
+| CORSMiddleware | Cross-Origin 접근 정책 |
+| PostgreSQL | 데이터베이스 |
+| Redis | 캐싱 및 Rate Limiting |
+| pytest | 자동화 테스트 |
+| Docker Compose | 컨테이너 관리 |
+| GitHub Actions | CI |
+| GHCR | 컨테이너 이미지 저장소 |
+| systemd | 서버 운영 자동화 |
+
+## 3. EC2 Restart Recovery
+
+Day33 실습 종료 이후 EC2를 다시 시작했다.
+
+퍼블릭 IPv4 주소가 변경되었지만 기존 백엔드 컨테이너와 자동화 서비스가 정상적으로 복구되었다.
+
+### Verification
+
+```bash
+cd ~/tripcs
+
+sudo docker compose ps -a
+
+curl -fsS http://127.0.0.1:8000/health/ready
+```
+
+### Result
+
+| Container | Status |
+|---|---|
+| api | Healthy |
+| db | Healthy |
+| redis | Healthy |
+| migrate | Exited (0) |
+
+```json
+{
+  "status": "ok",
+  "services": {
+    "database": "up",
+    "redis": "up"
+  }
+}
+```
+
+## 4. DDNS Real IP Change Verification
+
+Day33에서 구현한 DuckDNS 자동 갱신 기능을 실제 EC2 중지 및 시작 환경에서 검증했다.
+
+| Date | Public IPv4 |
+|---|---|
+| 2026-11-30 | 3.106.54.5 |
+| 2026-12-01 | 13.239.3.40 |
+
+### DNS Verification
+
+Windows PowerShell:
+
+```powershell
+nslookup tripcs.duckdns.org. 8.8.8.8
+```
+
+### Result
+
+```text
+Name: tripcs.duckdns.org
+Address: 13.239.3.40
+```
+
+### DDNS Service Logs
+
+```bash
+journalctl --user -u tripcs-ddns.service -n 15 --no-pager
+```
+
+```text
+Dec 01 13:25:17 [DDNS] Update PASSED
+Dec 01 13:30:18 [DDNS] Update PASSED
+```
+
+EC2 부팅 이후 DDNS 서비스가 자동 실행되고 약 5분 간격으로 반복 실행되는 것을 확인했다.
+
+새로운 퍼블릭 IPv4와 DNS 조회 결과가 일치하여 Day33의 DDNS 실제 IP 변경 대응 검증을 완료했다.
+
+## 5. Incident — SSH Connection Timeout
+
+EC2에 SSH 접속하는 과정에서 연결 타임아웃이 발생했다.
+
+```text
+ssh: connect to host 13.239.3.40 port 22:
+Connection timed out
+```
+
+AWS Security Group의 SSH 인바운드 규칙을 확인하고 현재 접속 IP에 대한 TCP 22번 포트 접근을 허용했다.
+
+수정 이후 SSH 접속에 성공했다.
+
+SSH 포트를 전체 인터넷에 공개하지 않고 필요한 IP로 제한했다.
+
+## 6. HTTP vs HTTPS
+
+HTTP는 전송 데이터를 자체적으로 암호화하지 않는다.
+
+HTTPS는 TLS를 활용하여 통신의 기밀성, 무결성 및 서버 인증을 제공한다.
+
+| Feature | HTTP | HTTPS |
+|---|---|---|
+| Default Port | 80 | 443 |
+| Encryption | No | Yes |
+| Server Authentication | No | Yes |
+| Integrity Protection | No | Yes |
+
+JWT 서명은 토큰의 무결성 검증을 위한 기능이며 네트워크 통신 암호화를 대체하지 않는다.
+
+따라서 인증 정보 및 JWT를 안전하게 전송하기 위해 HTTPS가 필요하다.
+
+## 7. TLS Termination Architecture
+
+Nginx에서 TLS 통신을 처리하고 내부 FastAPI 서버에는 HTTP로 요청을 전달하는 구조를 선택했다.
+
+```text
+Client
+    |
+HTTPS :443
+    |
+Nginx
+    |
+TLS Termination
+    |
+HTTP 127.0.0.1:8000
+    |
+FastAPI
+    |
+PostgreSQL / Redis
+```
+
+### Advantages
+
+- 애플리케이션과 TLS 인증서 관리 분리
+- 외부 HTTPS 요청의 진입점 통합
+- 기존 FastAPI 컨테이너 구조 유지
+- 인증서 갱신 및 Reverse Proxy 설정 중앙 관리
+
+## 8. Certbot Installation
+
+Snap 기반으로 Certbot을 설치했다.
+
+```bash
+sudo snap install --classic certbot
+
+sudo ln -s /snap/bin/certbot /usr/local/bin/certbot
+```
+
+### Verification
+
+```bash
+certbot --version
+
+which certbot
+```
+
+### Result
+
+```text
+certbot 5.10.0
+/usr/local/bin/certbot
+```
+
+## 9. ACME HTTP-01 Challenge
+
+Let's Encrypt는 인증서 발급 전에 도메인 제어 권한을 검증한다.
+
+TripCS에서는 HTTP-01 Webroot 인증 방식을 선택했다.
+
+| Method | Description |
+|---|---|
+| HTTP-01 | HTTP 경로의 인증 파일 검증 |
+| DNS-01 | DNS TXT 레코드 검증 |
+
+HTTP-01 방식에서는 인증 서버가 외부 HTTP 80번 포트를 통해 Challenge 파일에 접근할 수 있어야 한다.
+
+## 10. ACME Webroot Configuration
+
+```bash
+sudo mkdir -p /var/www/certbot/.well-known/acme-challenge
+
+sudo chmod 755 /var/www/certbot
+```
+
+Nginx에 ACME Challenge 전용 경로를 구성했다.
+
+```nginx
+location ^~ /.well-known/acme-challenge/ {
+    root /var/www/certbot;
+    default_type text/plain;
+    try_files $uri =404;
+}
+```
+
+인증서 발급 전 일반 HTTP API 접근은 차단했다.
+
+```nginx
+location / {
+    return 403;
+}
+```
+
+이를 통해 인증 경로를 외부에 제공하면서 일반 FastAPI 요청은 전달하지 않도록 구성했다.
+
+## 11. ACME Internal Verification
+
+```bash
+echo "tripcs-acme-test" | sudo tee \
+    /var/www/certbot/.well-known/acme-challenge/test
+```
+
+```bash
+curl -fsS \
+    -H "Host: tripcs.duckdns.org" \
+    http://127.0.0.1/.well-known/acme-challenge/test
+```
+
+### Result
+
+```text
+tripcs-acme-test
+```
+
+일반 API 경로 차단도 검증했다.
+
+```bash
+curl -I \
+    -H "Host: tripcs.duckdns.org" \
+    http://127.0.0.1/health/ready
+```
+
+```text
+HTTP/1.1 403 Forbidden
+```
+
+## 12. Incident — ACME Connection Timeout
+
+최초 인증서 발급 요청이 실패했다.
+
+```text
+Type: connection
+
+Detail:
+Timeout during connect (likely firewall problem)
+```
+
+### Root Cause
+
+AWS Security Group에서 HTTP 80번 포트의 접근 범위가 개인 IP로 제한되어 있었다.
+
+Let's Encrypt 인증 서버가 EC2의 ACME Challenge 경로에 접근할 수 없었다.
+
+### Solution
+
+HTTP 80번 포트의 접근 범위를 전체 IPv4로 변경했다.
+
+### Security Group Policy
+
+| Type | Port | Source |
+|---|---|---|
+| SSH | 22 | My IP |
+| HTTP | 80 | 0.0.0.0/0 |
+| HTTPS | 443 | My IP |
+
+HTTP 규칙 변경 이후 인증서 발급에 성공했다.
+
+HTTPS 규칙의 최종 적용 및 외부 접근 여부는 추가 확인이 필요하다.
+
+FastAPI, PostgreSQL, Redis 포트는 외부에 직접 공개하지 않는 기존 정책을 유지한다.
+
+## 13. TLS Certificate Issuance
+
+```bash
+sudo certbot certonly \
+    --webroot \
+    -w /var/www/certbot \
+    -d tripcs.duckdns.org
+```
+
+### Result
+
+```text
+Successfully received certificate.
+```
+
+| Property | Value |
+|---|---|
+| Domain | tripcs.duckdns.org |
+| Issuer | Let's Encrypt |
+| Issue Date | 2026-12-01 |
+| Expiration Date | 2027-03-01 |
+| Validation | HTTP-01 |
+| Authenticator | Webroot |
+
+Certbot에서 자동 갱신 작업이 설정되었다는 메시지도 확인했다.
+
+## 14. Certificate Files
+
+```text
+/etc/letsencrypt/live/tripcs.duckdns.org/
+├── cert.pem
+├── chain.pem
+├── fullchain.pem
+└── privkey.pem
+```
+
+| File | Responsibility |
+|---|---|
+| cert.pem | 서버 인증서 |
+| chain.pem | 중간 인증서 체인 |
+| fullchain.pem | 서버 인증서 및 중간 인증서 체인 |
+| privkey.pem | TLS 개인키 |
+
+개인키는 외부에 공개하거나 GitHub에 업로드하지 않는다.
+
+## 15. Nginx HTTPS Configuration
+
+다음은 Day34에서 설계한 최종 Nginx 설정이다.
+
+실제 서버 반영 여부와 외부 HTTPS 응답은 최종 통합 테스트에서 확인한다.
+
+```nginx
+server {
+    listen 80 default_server;
+
+    server_name _;
+    server_tokens off;
+
+    return 444;
+}
+
+server {
+    listen 80;
+
+    server_name tripcs.duckdns.org;
+    server_tokens off;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location / {
+        return 308 https://tripcs.duckdns.org$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl default_server;
+
+    server_name _;
+    server_tokens off;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_reject_handshake on;
+
+    return 444;
+}
+
+server {
+    listen 443 ssl;
+
+    server_name tripcs.duckdns.org;
+    server_tokens off;
+
+    ssl_certificate /etc/letsencrypt/live/tripcs.duckdns.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/tripcs.duckdns.org/privkey.pem;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:TRIPCS_SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    client_max_body_size 10M;
+
+    access_log /var/log/nginx/tripcs-access.log;
+    error_log /var/log/nginx/tripcs-error.log;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 60s;
+    }
+}
+```
+
+### Security Configuration
+
+- TLS 1.2 및 TLS 1.3 허용
+- 등록되지 않은 TLS 서버 이름의 핸드셰이크 거부
+- HTTP Host Filtering
+- HTTP to HTTPS Redirect
+- Day33의 IP 헤더 위조 방지 설정 유지
+- FastAPI 내부 포트 바인딩 유지
+
+## 16. HTTP to HTTPS Redirect
+
+```nginx
+return 308 https://tripcs.duckdns.org$request_uri;
+```
+
+308 Permanent Redirect는 HTTP Method와 요청 본문을 유지하는 영구 리다이렉트이다.
+
+| Status Code | Type | Method Preservation Guarantee |
+|---|---|---|
+| 301 | Permanent | No |
+| 302 | Temporary | No |
+| 307 | Temporary | Yes |
+| 308 | Permanent | Yes |
+
+ACME Challenge 경로는 인증서 갱신을 위해 HTTP 접근을 유지한다.
+
+리다이렉트는 최초 HTTP 요청을 암호화하지 않으므로 프론트엔드에서 처음부터 HTTPS API 주소를 사용해야 한다.
+
+## 17. Certificate Renewal Automation
+
+Certbot이 등록한 자동 갱신 작업을 활용한다.
+
+```bash
+sudo systemctl list-timers --all --no-pager | grep -i certbot
+```
+
+인증서 갱신 이후 Nginx가 새로운 인증서를 로드하도록 Deploy Hook을 설계했다.
+
+File:
+
+/etc/letsencrypt/renewal-hooks/deploy/10-reload-nginx.sh
+
+```bash
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+echo "[TLS] Certificate renewed. Reloading Nginx..."
+
+/usr/sbin/nginx -t
+/usr/bin/systemctl reload nginx
+
+echo "[TLS] Nginx reload PASSED"
+```
+
+### Renewal Simulation
+
+```bash
+sudo certbot renew --dry-run --run-deploy-hooks
+```
+
+모의 갱신을 통해 기존 운영 인증서를 교체하지 않고 인증 검증 과정과 Reload Hook을 테스트할 수 있다.
+
+타이머 상태, Deploy Hook 실제 설치 여부 및 모의 갱신 결과는 최종 확인이 필요하다.
+
+## 18. CORS — Cross-Origin Resource Sharing
+
+CORS는 브라우저에서 다른 Origin의 리소스에 접근할 때 적용되는 정책이다.
+
+Origin은 다음 세 가지 요소로 구성된다.
+
+```text
+Scheme + Host + Port
+```
+
+### Example
+
+```text
+Frontend:
+http://localhost:3000
+
+Backend:
+https://tripcs.duckdns.org
+```
+
+프론트엔드와 백엔드의 Origin이 다르므로 브라우저 기반 API 통신을 위해 적절한 CORS 설정이 필요하다.
+
+CORS는 사용자 인증이나 서버 방화벽을 대체하지 않는다.
+
+## 19. CORS Policy
+
+| Configuration | Value |
+|---|---|
+| Allowed Origins | localhost:3000, 127.0.0.1:3000 |
+| Allowed Methods | GET, POST, PUT, PATCH, DELETE, OPTIONS |
+| Allowed Headers | Authorization, Content-Type, X-Request-ID |
+| Exposed Headers | X-Request-ID |
+| Allow Credentials | False |
+| Preflight Max Age | 600 seconds |
+| Wildcard Origin | Rejected |
+
+현재 JWT Bearer Token 인증 구조를 기준으로 정책을 설계했다.
+
+향후 프론트엔드 배포 주소가 확정되면 환경변수에 해당 Origin을 추가한다.
+
+## 20. CORS Configuration Module
+
+File:
+
+backend/cors.py
+
+```python
+import os
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+
+def get_allowed_origins() -> list[str]:
+    raw_origins = os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    )
+
+    origins = [
+        origin.strip()
+        for origin in raw_origins.split(",")
+        if origin.strip()
+    ]
+
+    if "*" in origins:
+        raise ValueError(
+            "Wildcard CORS origins are not allowed"
+        )
+
+    return list(dict.fromkeys(origins))
+
+
+def configure_cors(app: FastAPI) -> None:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=get_allowed_origins(),
+        allow_credentials=False,
+        allow_methods=[
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+            "OPTIONS",
+        ],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-Request-ID",
+        ],
+        expose_headers=[
+            "X-Request-ID",
+        ],
+        max_age=600,
+    )
+```
+
+### Features
+
+- 환경변수 기반 Origin 설정
+- 쉼표로 구분된 Origin 목록 처리
+- 공백 및 빈 문자열 제거
+- 중복 Origin 제거
+- Wildcard Origin 차단
+- 명시적 HTTP Method 및 Header 허용
+- JWT Authorization Header 지원
+- Request ID 응답 헤더 노출
+- Preflight 응답 캐시 설정
+
+## 21. FastAPI Integration
+
+File:
+
+backend/main.py
+
+기존 애플리케이션에 CORS 설정 모듈을 연결했다.
+
+```python
+from backend.cors import configure_cors
+
+# Existing FastAPI configuration
+
+app = FastAPI()
+
+app.add_middleware(RequestLoggingMiddleware)
+
+configure_cors(app)
+```
+
+CORS 미들웨어를 등록하여 유효한 Preflight 요청을 라우터에 전달하기 전에 처리하도록 구성했다.
+
+## 22. Environment Configuration
+
+File:
+
+.env.example
+
+```dotenv
+# CORS
+CORS_ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
+```
+
+실제 .env 파일은 GitHub에 게시하지 않는다.
+
+현재 코드의 기본값도 동일한 로컬 Origin 목록으로 구성되어 있다.
+
+향후 운영 환경에서는 실제 프론트엔드 주소에 맞는 CORS 정책을 명시적으로 관리한다.
+
+## 23. CORS Preflight Request
+
+브라우저는 특정 Cross-Origin 요청을 전송하기 전에 OPTIONS 요청으로 서버의 허용 정책을 확인한다.
+
+### Request
+
+```http
+OPTIONS /health/live HTTP/1.1
+Origin: http://localhost:3000
+Access-Control-Request-Method: GET
+Access-Control-Request-Headers: authorization
+```
+
+### Expected Flow
+
+```text
+Browser
+    |
+OPTIONS Preflight
+    |
+CORSMiddleware
+    |
+Origin / Method / Header Validation
+    |
+200 OK or 400 Bad Request
+```
+
+허용된 요청의 경우 브라우저는 CORS 응답 헤더를 확인하고 실제 API 요청을 진행할 수 있다.
+
+## 24. Incident — CORS 405 Method Not Allowed
+
+초기 CORS 통합 테스트에서 OPTIONS 요청이 실패했다.
+
+```text
+HTTP/1.1 405 Method Not Allowed
+allow: GET
+```
+
+### Root Cause
+
+backend/main.py에서 configure_cors 함수를 import했지만 실제 호출하지 않았다.
+
+```python
+from backend.cors import configure_cors
+```
+
+함수를 import하는 것만으로는 미들웨어가 등록되지 않는다.
+
+### Solution
+
+```python
+configure_cors(app)
+```
+
+FastAPI 애플리케이션 생성 이후 CORS 설정 함수를 호출하도록 수정했다.
+
+별도의 OPTIONS 라우터를 추가하지 않고 미들웨어 등록 문제를 해결했다.
+
+## 25. Local CORS Integration Verification
+
+Windows PowerShell:
+
+```powershell
+curl.exe -i -X OPTIONS "http://127.0.0.1:8000/health/live" `
+    -H "Origin: http://localhost:3000" `
+    -H "Access-Control-Request-Method: GET" `
+    -H "Access-Control-Request-Headers: authorization"
+```
+
+### Result
+
+```text
+HTTP/1.1 200 OK
+
+access-control-allow-methods:
+GET, POST, PUT, PATCH, DELETE, OPTIONS
+
+access-control-max-age: 600
+
+access-control-allow-headers:
+Accept, Accept-Language, Authorization,
+Content-Language, Content-Type, X-Request-ID
+
+access-control-allow-origin:
+http://localhost:3000
+
+OK
+```
+
+### Before / After
+
+| Test | Before | After |
+|---|---|---|
+| CORS Preflight | 405 | 200 |
+| CORSMiddleware Registration | Missing | Configured |
+| Allowed Origin Header | Missing | Present |
+
+미들웨어 등록 문제를 해결한 이후 정상적인 Preflight 응답을 확인했다.
+
+## 26. CORS Automated Tests
+
+File:
+
+tests/test_cors.py
+
+별도의 FastAPI 테스트 애플리케이션을 구성하여 CORS 정책을 검증했다.
+
+### Test Cases
+
+| Test | Purpose |
+|---|---|
+| test_allowed_origin | 허용된 Origin 응답 |
+| test_disallowed_origin | 비허용 Origin의 허용 헤더 미반환 |
+| test_allowed_preflight | 정상 Preflight |
+| test_disallowed_preflight | 비허용 Origin Preflight |
+| test_disallowed_method | 허용되지 않은 Method |
+| test_disallowed_header | 허용되지 않은 Header |
+| test_request_without_origin | 일반 HTTP 요청 |
+| test_wildcard_origin_rejected | Wildcard Origin 거부 |
+| test_credentials_not_enabled | Credential 정책 |
+| test_exposed_request_id | Request ID 헤더 노출 정책 |
+
+신규 CORS 테스트는 총 10개로 구성했다.
+
+### Execution
+
+```powershell
+python -m pytest tests/test_cors.py -v
+
+python -m pytest -q
+```
+
+### Result
+
+- 신규 CORS 테스트 통과
+- 전체 회귀 테스트 통과
+
+전체 테스트의 정확한 통과 개수는 실행 로그를 통해 추가 확인한다.
+
+별도 테스트 애플리케이션을 사용한 테스트이므로 실제 TripCS 애플리케이션의 미들웨어 등록 여부는 통합 테스트로 별도 검증했다.
+
+## 27. Incident — PowerShell Execution Policy
+
+Windows PowerShell에서 가상환경 활성화 과정 중 PSSecurityException이 발생했다.
+
+### Solution
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
+
+.\venv\Scripts\Activate.ps1
+```
+
+현재 PowerShell 프로세스에만 실행 정책 변경을 적용하여 가상환경을 활성화했다.
+
+## 28. Git Version Control
+
+### Changed Files
+
+```text
+.env.example
+backend/main.py
+backend/cors.py
+tests/test_cors.py
+```
+
+### Commit and Push
+
+```powershell
+git add backend/cors.py backend/main.py tests/test_cors.py .env.example
+
+git commit -m "Day34: Configure CORS middleware and security tests"
+
+git push origin main
+```
+
+로컬 테스트 통과 이후 GitHub Push를 완료했다.
+
+GitHub Actions 실행 결과와 EC2의 신규 이미지 자동 배포 여부는 최종 확인이 필요하다.
+
+## 29. Final Target Architecture
+
+```text
+Next.js Frontend
+http://localhost:3000
+    |
+HTTPS Request
+    |
+tripcs.duckdns.org
+    |
+AWS Security Group
+    |
+Nginx :443
+    |
+TLS Termination
+Host Filtering
+Proxy Headers
+    |
+FastAPI :8000
+    |
+CORSMiddleware
+    |
+Request Logging
+JWT Authentication
+Rate Limiting
+    |
+PostgreSQL / Redis
+```
+
+### Operational Automation
+
+```text
+GitHub Push
+    |
+GitHub Actions
+    |
+Test / Build / Security Scan
+    |
+GHCR
+    |
+systemd Auto Deploy Timer
+
+EC2 Public IP Change
+    |
+systemd DDNS Timer
+    |
+DuckDNS Update
+
+TLS Certificate Renewal
+    |
+Certbot Scheduled Task
+    |
+Deploy Hook
+    |
+Nginx Reload
+```
+
+## 30. Production Verification Commands
+
+### Deployed Git Revision
+
+```bash
+sudo docker inspect tripcs-api-1 \
+    --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+```
+
+Windows:
+
+```powershell
+git rev-parse HEAD
+```
+
+### HTTPS Readiness
+
+```powershell
+curl.exe "https://tripcs.duckdns.org/health/ready"
+```
+
+### HTTP Redirect
+
+```powershell
+curl.exe -I "http://tripcs.duckdns.org/health/ready"
+```
+
+Expected: HTTP 308 Permanent Redirect.
+
+### Allowed Origin
+
+```powershell
+curl.exe -i -X OPTIONS "https://tripcs.duckdns.org/health/live" `
+    -H "Origin: http://localhost:3000" `
+    -H "Access-Control-Request-Method: GET" `
+    -H "Access-Control-Request-Headers: authorization"
+```
+
+Expected: HTTP 200 with Access-Control-Allow-Origin.
+
+### Disallowed Origin
+
+```powershell
+curl.exe -i -X OPTIONS "https://tripcs.duckdns.org/health/live" `
+    -H "Origin: https://unknown.example.com" `
+    -H "Access-Control-Request-Method: GET"
+```
+
+Expected: HTTP 400.
+
+위 명령어는 운영 서버 최종 검증을 위한 절차이며 실제 성공 결과와 구분한다.
+
+## 31. Final Verification Status
+
+| Test | Result |
+|---|---|
+| EC2 Restart Recovery | PASSED |
+| Database Readiness | PASSED |
+| Redis Readiness | PASSED |
+| DDNS Repeated Execution | PASSED |
+| DDNS After Public IP Change | PASSED |
+| Certbot Installation | PASSED |
+| ACME Internal Verification | PASSED |
+| HTTP API Blocking | PASSED |
+| ACME Firewall Troubleshooting | PASSED |
+| TLS Certificate Issuance | PASSED |
+| CORS Middleware Implementation | PASSED |
+| CORS 405 Troubleshooting | PASSED |
+| Local Allowed Preflight | PASSED |
+| CORS pytest | PASSED — self-reported |
+| Regression pytest | PASSED — self-reported |
+| GitHub Push | COMPLETED — self-reported |
+| Production HTTPS | Pending Verification |
+| HTTP 308 Redirect | Pending Verification |
+| Certificate Renewal Dry Run | Pending Verification |
+| GitHub Actions | Pending Verification |
+| New Image Auto Deployment | Pending Verification |
+| Production CORS | Pending Verification |
+
+## 32. Limitations & Future Improvements
+
+- 운영 서버 HTTPS 및 CORS 최종 통합 테스트
+- 인증서 자동 갱신 타이머 및 Deploy Hook 검증
+- 실제 인증서 갱신 결과 확인
+- 운영 환경 전용 Origin 허용 목록 설정
+- Origin 환경변수 형식 및 운영 설정 검증 강화
+- 미처리 서버 오류 응답에 대한 CORS 정책 검토
+- 실제 브라우저 환경의 JWT API 요청 테스트
+- Swagger UI 운영 접근 정책 검토
+- HSTS 적용 검토
+- HTTPS 환경에서 OAuth Redirect URI 갱신
+- Docker Gateway 변경 대응
+- AWS Budgets 비용 알림 설정
+- 노출된 DuckDNS 토큰 재발급 최종 확인
+
+EC2가 중지되어 있는 동안에는 DDNS, 자동 배포 및 인증서 갱신 작업이 실행되지 않는다.
+
+## 33. What I Learned
+
+Day34에서는 HTTPS 통신을 위한 TLS 인증서를 발급하고 Nginx 기반 TLS Termination 구조를 설계했다.
+
+인증서 발급 과정에서 AWS Security Group의 HTTP 접근 제한으로 발생한 ACME Connection Timeout 문제를 분석하고 해결했다.
+
+FastAPI에서는 환경변수 기반 CORS 설정 모듈을 구현하여 향후 Next.js 프론트엔드와의 API 통신을 준비했다.
+
+CORS 통합 테스트 중 발생한 405 오류를 분석하여 설정 함수 호출 누락을 발견하고 미들웨어 등록 문제를 해결했다.
+
+신규 CORS 테스트와 전체 회귀 테스트를 실행하고 GitHub Push를 완료했다.
+
+# Day35 — Next.js Frontend Initialization & API Integration
+
+## 1. 학습 목표
+
+- React, TypeScript, Next.js 기본 개념 이해
+- Node.js 및 npm 개발 환경 구축
+- Next.js App Router 프로젝트 생성
+- Tailwind CSS 기반 메인 페이지 구현
+- Monorepo 프로젝트 구조 구성
+- 환경변수 기반 API 주소 관리
+- TypeScript API 응답 타입 정의
+- 공통 API Client 구현
+- React useState 기반 상태 관리
+- 비동기 API 통신 및 예외 처리
+- 로컬 FastAPI 백엔드 연동
+- AWS EC2 HTTPS API 연동
+- 브라우저 Network 개발자 도구 활용
+- ESLint 및 TypeScript 검사
+- Next.js Production Build
+- 프론트엔드 전용 CI 파이프라인 설계
+
+## 2. 기술 스택
+
+| Technology | Purpose |
+|---|---|
+| Next.js 16.5.0 | React 기반 웹 프레임워크 |
+| React | 컴포넌트 기반 UI |
+| TypeScript | 정적 타입 검사 |
+| Tailwind CSS | UI 스타일링 |
+| Node.js | JavaScript 실행 환경 |
+| npm | 패키지 관리 |
+| Turbopack | 개발 번들러 |
+| ESLint | 코드 품질 검사 |
+| Fetch API | HTTP API 통신 |
+| FastAPI | 백엔드 REST API |
+| PostgreSQL | 데이터베이스 |
+| Redis | 캐싱 및 Rate Limiting |
+| AWS EC2 | 클라우드 백엔드 |
+| Nginx | Reverse Proxy |
+| Let's Encrypt | TLS 인증서 |
+| DuckDNS | Dynamic DNS |
+| GitHub Actions | CI 자동화 |
+
+## 3. Frontend Development Environment
+
+Windows PowerShell에서 Node.js 및 npm 기반 프론트엔드 개발 환경을 구성했다.
+
+```powershell
+node --version
+
+npm.cmd --version
+
+npx.cmd --version
+```
+
+PowerShell의 스크립트 실행 정책 문제를 피하기 위해 npm.cmd와 npx.cmd를 사용했다.
+
+## 4. Next.js Project Initialization
+
+기존 TripCS 저장소 내부에 frontend 디렉터리를 생성했다.
+
+```powershell
+cd D:\coding\trip_planner
+
+npx.cmd create-next-app@latest frontend --typescript --tailwind --eslint --app --src-dir --use-npm --import-alias "@/*" --yes
+```
+
+### Project Configuration
+
+| Option | Description |
+|---|---|
+| --typescript | TypeScript 사용 |
+| --tailwind | Tailwind CSS 사용 |
+| --eslint | ESLint 설정 |
+| --app | App Router 사용 |
+| --src-dir | src 디렉터리 구조 |
+| --use-npm | npm 패키지 관리자 |
+| --import-alias | 절대 경로 import 설정 |
+
+## 5. Development Server
+
+```powershell
+cd D:\coding\trip_planner\frontend
+
+npm.cmd run dev
+```
+
+### Result
+
+```text
+Next.js 16.5.0 (Turbopack)
+
+Local: http://localhost:3000
+
+Ready in 401ms
+```
+
+추가적으로 다음 기능이 활성화된 것을 확인했다.
+
+- Cache Components
+- Partial Prefetching
+
+파일시스템 성능 관련 Slow filesystem detected 경고가 발생했지만 개발 서버는 정상적으로 실행되었다.
+
+개발 서버의 외부 노출을 줄이기 위해 localhost 바인딩 방식을 사용하도록 구성했다.
+
+```powershell
+npm.cmd run dev -- --hostname 127.0.0.1
+```
+
+## 6. Monorepo Architecture
+
+기존 백엔드 저장소에 프론트엔드를 추가하는 Monorepo 구조를 선택했다.
+
+```text
+trip_planner/
+├── .github/
+│   └── workflows/
+├── alembic/
+├── backend/
+├── tests/
+├── frontend/
+│   ├── public/
+│   ├── src/
+│   ├── package.json
+│   ├── package-lock.json
+│   ├── tsconfig.json
+│   ├── next.config.ts
+│   ├── .gitignore
+│   ├── .env.local
+│   └── .env.example
+├── Dockerfile
+├── .dockerignore
+├── .gitignore
+└── requirements.txt
+```
+
+### Advantages
+
+- 프론트엔드와 백엔드 코드 통합 관리
+- API 변경과 UI 변경 이력 관리
+- 하나의 GitHub 저장소 활용
+- 프론트엔드 및 백엔드 CI 분리 가능
+- 통합 프로젝트 문서 관리
+
+기존 FastAPI 프로젝트 구조는 변경하지 않았다.
+
+## 7. Frontend Directory Structure
+
+```text
+frontend/src/
+├── app/
+│   ├── page.tsx
+│   ├── layout.tsx
+│   └── globals.css
+├── components/
+│   └── HealthStatus.tsx
+├── lib/
+│   └── api.ts
+└── types/
+    └── health.ts
+```
+
+| Directory | Responsibility |
+|---|---|
+| app | 페이지 및 라우팅 |
+| components | 재사용 가능한 UI |
+| lib | 공통 API 및 유틸리티 로직 |
+| types | TypeScript 데이터 타입 정의 |
+
+백엔드의 Router, Service, Schema 분리와 마찬가지로 프론트엔드에서도 관심사를 분리했다.
+
+## 8. Next.js App Router
+
+Next.js App Router는 파일 시스템 기반 라우팅을 제공한다.
+
+```text
+src/app/page.tsx
+→ /
+
+src/app/login/page.tsx
+→ /login
+
+src/app/trips/page.tsx
+→ /trips
+
+src/app/trips/[id]/page.tsx
+→ /trips/1
+```
+
+Day35에서는 메인 페이지를 구현했으며 로그인, 여행 관리 등의 추가 페이지는 이후 구현할 예정이다.
+
+## 9. Environment Configuration
+
+환경변수를 통해 백엔드 API 주소를 관리했다.
+
+File: frontend/.env.local
+
+### Local Development
+
+```dotenv
+NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
+```
+
+### Cloud Integration
+
+```dotenv
+NEXT_PUBLIC_API_BASE_URL=https://tripcs.duckdns.org
+```
+
+API 주소를 변경할 때 애플리케이션 코드를 직접 수정하지 않고 환경변수로 관리할 수 있도록 구성했다.
+
+NEXT_PUBLIC_ 접두사가 붙은 환경변수는 브라우저에 공개될 수 있으므로 다음과 같은 비밀값을 저장하지 않는다.
+
+- JWT Secret Key
+- PostgreSQL Password
+- OAuth Client Secret
+- DuckDNS Token
+- TLS Private Key
+
+## 10. TypeScript API Response Types
+
+File: frontend/src/types/health.ts
+
+```typescript
+export interface HealthResponse {
+  status: string;
+}
+
+export interface ReadinessResponse {
+  status: string;
+  services: {
+    database: string;
+    redis: string;
+  };
+}
+```
+
+기존 FastAPI Readiness API 응답 구조를 기준으로 TypeScript 타입을 정의했다.
+
+### Expected API Response
+
+```json
+{
+  "status": "ok",
+  "services": {
+    "database": "up",
+    "redis": "up"
+  }
+}
+```
+
+TypeScript interface를 통해 프론트엔드에서 사용하는 데이터 구조를 명시적으로 관리한다.
+
+TypeScript의 정적 타입은 실제 JSON 응답을 런타임에 검증하지 않으므로 별도의 응답 검증 기능은 향후 개선한다.
+
+## 11. Common API Client
+
+File: frontend/src/lib/api.ts
+
+```typescript
+import type {
+  HealthResponse,
+  ReadinessResponse,
+} from "@/types/health";
+
+export const API_BASE_URL = (
+  process.env.NEXT_PUBLIC_API_BASE_URL ||
+  "http://127.0.0.1:8000"
+).replace(/\/+$/, "");
+
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+export async function apiFetch<T>(
+  path: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(options.headers);
+
+  if (!headers.has("Accept")) {
+    headers.set("Accept", "application/json");
+  }
+
+  const response = await fetch(
+    `${API_BASE_URL}${path}`,
+    {
+      ...options,
+      headers,
+      cache: "no-store",
+      signal:
+        options.signal ?? AbortSignal.timeout(10000),
+    },
+  );
+
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      `API request failed: ${response.status}`,
+    );
+  }
+
+  return (await response.json()) as T;
+}
+
+export function getHealth(): Promise<HealthResponse> {
+  return apiFetch<HealthResponse>("/health/live");
+}
+
+export function getReadiness(): Promise<ReadinessResponse> {
+  return apiFetch<ReadinessResponse>("/health/ready");
+}
+```
+
+### API Client Features
+
+- 환경변수 기반 Base URL 관리
+- URL 마지막 슬래시 제거
+- Generic 기반 응답 타입 관리
+- 공통 HTTP 요청 헤더 처리
+- HTTP 상태 코드 검사
+- 사용자 정의 API 예외
+- 캐시 사용 제한
+- 기본 10초 요청 Timeout
+- 비동기 JSON 응답 처리
+
+호출자가 별도의 AbortSignal을 전달한 경우 해당 Signal을 사용한다.
+
+현재 API Client는 JSON 응답을 전제로 구현했다. HTTP 204 No Content, 파일 응답, 런타임 스키마 검증 등의 처리는 이후 추가한다.
+
+## 12. Generic API Design
+
+TypeScript Generic을 사용하여 하나의 API 함수에서 여러 응답 타입을 처리하도록 설계했다.
+
+```typescript
+apiFetch<HealthResponse>("/health/live");
+
+apiFetch<ReadinessResponse>("/health/ready");
+```
+
+향후 회원가입, 로그인, 여행 CRUD 및 장소 검색 API에서도 동일한 공통 요청 함수를 활용할 예정이다.
+
+## 13. API Error Handling
+
+Fetch API는 HTTP 400, 404, 500, 503 등의 응답을 받더라도 자동으로 예외를 발생시키지 않는다.
+
+따라서 response.ok를 명시적으로 확인했다.
+
+```typescript
+if (!response.ok) {
+  throw new ApiError(
+    response.status,
+    `API request failed: ${response.status}`,
+  );
+}
+```
+
+HTTP 상태 코드를 포함하는 사용자 정의 예외를 통해 API 요청 실패를 처리할 수 있도록 구성했다.
+
+네트워크 연결 실패 및 Timeout 오류는 fetch에서 발생한 예외를 컴포넌트에서 처리한다.
+
+## 14. React HealthStatus Component
+
+File: frontend/src/components/HealthStatus.tsx
+
+```tsx
+"use client";
+
+import { useState } from "react";
+import { API_BASE_URL, getReadiness } from "@/lib/api";
+import type { ReadinessResponse } from "@/types/health";
+
+export default function HealthStatus() {
+  const [health, setHealth] =
+    useState<ReadinessResponse | null>(null);
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function checkHealth() {
+    setLoading(true);
+    setError(null);
+    setHealth(null);
+
+    try {
+      const data = await getReadiness();
+      setHealth(data);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unknown error occurred",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const services = [
+    {
+      name: "FastAPI",
+      connected: health?.status === "ok",
+    },
+    {
+      name: "PostgreSQL",
+      connected: health?.services.database === "up",
+    },
+    {
+      name: "Redis",
+      connected: health?.services.redis === "up",
+    },
+  ];
+
+  return (
+    <section className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+      <h2 className="text-xl font-bold text-slate-900">
+        Backend Connection
+      </h2>
+
+      <p className="mt-2 break-all text-sm text-slate-500">
+        {API_BASE_URL}
+      </p>
+
+      <div className="mt-6 space-y-3">
+        {services.map((service) => (
+          <div
+            key={service.name}
+            className="flex items-center justify-between rounded-lg bg-slate-50 p-4"
+          >
+            <span className="font-medium text-slate-700">
+              {service.name}
+            </span>
+
+            <span
+              className={`text-sm font-semibold ${
+                service.connected
+                  ? "text-emerald-600"
+                  : "text-slate-500"
+              }`}
+            >
+              {loading
+                ? "Checking..."
+                : service.connected
+                  ? "Connected"
+                  : health
+                    ? "Unavailable"
+                    : "Unknown"}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      {error && (
+        <div className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-700">
+          {error}
+        </div>
+      )}
+
+      <button
+        type="button"
+        onClick={checkHealth}
+        disabled={loading}
+        className="mt-6 w-full rounded-lg bg-blue-600 px-4 py-3 font-semibold text-white transition hover:bg-blue-700 disabled:opacity-50"
+      >
+        {loading ? "Checking..." : "Check Connection"}
+      </button>
+    </section>
+  );
+}
+```
+
+## 15. React State Management
+
+React useState를 활용하여 API 요청 상태를 관리했다.
+
+```tsx
+const [health, setHealth] =
+  useState<ReadinessResponse | null>(null);
+
+const [loading, setLoading] = useState(false);
+
+const [error, setError] =
+  useState<string | null>(null);
+```
+
+| State | Responsibility |
+|---|---|
+| health | 백엔드 Readiness 응답 |
+| loading | API 요청 진행 여부 |
+| error | API 요청 오류 메시지 |
+
+상태 변경에 따라 React가 컴포넌트를 다시 렌더링하도록 구성했다.
+
+## 16. Client Component
+
+HealthStatus 컴포넌트는 상태 관리와 사용자 클릭 이벤트를 사용하므로 Client Component로 정의했다.
+
+```tsx
+"use client";
+```
+
+메인 페이지는 별도의 Client Component 선언 없이 HealthStatus를 포함하도록 구성했다.
+
+브라우저 상호작용이 필요한 영역을 Client Component로 분리하여 페이지 전체를 불필요하게 Client Component로 변경하지 않았다.
+
+## 17. Async Request Lifecycle
+
+```text
+User Click
+    |
+setLoading(true)
+    |
+getReadiness()
+    |
+apiFetch()
+    |
+FastAPI Request
+    |
+    +-- Success
+    |      |
+    |      setHealth(data)
+    |
+    +-- Failure
+           |
+           setError(message)
+    |
+finally
+    |
+setLoading(false)
+    |
+React Re-render
+```
+
+try, catch, finally를 활용하여 성공 및 실패 여부와 관계없이 로딩 상태를 종료하도록 구현했다.
+
+요청 진행 중에는 버튼을 비활성화하여 일반적인 반복 클릭을 제한했다.
+
+## 18. Conditional Rendering
+
+```tsx
+{error && (
+  <div className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-700">
+    {error}
+  </div>
+)}
+```
+
+오류 상태가 존재할 때만 오류 메시지를 표시한다.
+
+| UI Status | Meaning |
+|---|---|
+| Unknown | 연결 상태 미확인 |
+| Checking... | API 요청 진행 중 |
+| Connected | 성공 응답에서 정상 상태 확인 |
+| Unavailable | 성공 응답에서 비정상 상태 확인 |
+
+Readiness API가 HTTP 503을 반환하는 경우에는 ApiError가 발생하므로 각 서비스는 Unknown으로 표시되고 오류 메시지가 출력된다.
+
+향후 503 응답 본문을 파싱하여 장애가 발생한 개별 서비스를 표시하도록 개선할 예정이다.
+
+## 19. TripCS Main Page
+
+File: frontend/src/app/page.tsx
+
+```tsx
+import HealthStatus from "@/components/HealthStatus";
+
+export default function Home() {
+  return (
+    <main className="min-h-screen bg-slate-50 text-slate-900">
+      <header className="border-b border-slate-800 bg-slate-900 text-white">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-5">
+          <span className="text-2xl font-bold">
+            TripCS
+          </span>
+
+          <span className="text-sm text-slate-300">
+            Developer v0.1
+          </span>
+        </div>
+      </header>
+
+      <section className="mx-auto flex max-w-6xl flex-col items-center px-6 py-20">
+        <span className="mb-4 rounded-full bg-blue-100 px-4 py-2 text-sm font-medium text-blue-700">
+          Your Travel Companion
+        </span>
+
+        <h1 className="text-center text-4xl font-bold tracking-tight sm:text-5xl">
+          Plan your next trip.
+        </h1>
+
+        <p className="mt-4 max-w-lg text-center text-slate-500">
+          Create trips, organize schedules, discover
+          new places, and manage your travel plans.
+        </p>
+
+        <div className="mt-12 flex w-full justify-center">
+          <HealthStatus />
+        </div>
+      </section>
+
+      <footer className="py-8 text-center text-sm text-slate-400">
+        TripCS — FastAPI & Next.js
+      </footer>
+    </main>
+  );
+}
+```
+
+### UI Features
+
+- TripCS 브랜드 헤더
+- 여행 계획 서비스 소개
+- 반응형 Tailwind CSS 레이아웃
+- 백엔드 연결 상태 카드
+- API 요청 버튼
+- 로딩 및 오류 메시지 표시
+
+## 20. Local Development Architecture
+
+```text
+Windows Development Environment
+
+Browser
+    |
+Next.js :3000
+    |
+Fetch API
+    |
+FastAPI :8000
+    |
+    +-- PostgreSQL
+    +-- Redis
+```
+
+### Frontend
+
+```powershell
+cd D:\coding\trip_planner\frontend
+
+npm.cmd run dev -- --hostname 127.0.0.1
+```
+
+### Backend
+
+```powershell
+cd D:\coding\trip_planner
+
+.\venv\Scripts\Activate.ps1
+
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+로컬 백엔드의 PostgreSQL 및 Redis 의존 서비스도 실행되어 있어야 한다.
+
+## 21. Incident — HTTP 503 Service Unavailable
+
+초기 프론트엔드 연동 과정에서 다음 오류가 발생했다.
+
+```text
+API request failed: 503
+```
+
+### Analysis
+
+프론트엔드에서 API 요청을 전송하고 HTTP 응답을 수신한 것은 확인되었다.
+
+따라서 단순한 프론트엔드 렌더링 오류가 아니라 백엔드의 Readiness 상태 문제로 판단했다.
+
+### Cause
+
+Docker 실행 환경이 중지된 상태였다.
+
+PostgreSQL과 Redis 중 어느 서비스가 직접적인 장애 원인이었는지는 개별 로그로 확정하지 않았다.
+
+### Solution
+
+Docker Desktop을 실행하고 백엔드 의존 서비스의 실행 환경을 복구했다.
+
+### Result
+
+```text
+FastAPI      Connected
+PostgreSQL   Connected
+Redis        Connected
+```
+
+로컬 프론트엔드와 백엔드 연동에 성공했다.
+
+또한 API Client의 HTTP 오류 처리와 React의 오류 메시지 표시 기능이 정상적으로 동작하는 것을 확인했다.
+
+## 22. Browser Developer Tools
+
+브라우저 개발자 도구의 Network 탭을 활용하여 API 요청을 분석하는 절차를 학습했다.
+
+### Verification Items
+
+- Request URL
+- Request Method
+- HTTP Status Code
+- Request Headers
+- Response Headers
+- JSON Response
+- CORS Response Headers
+
+Day34에서 구성한 CORS 정책을 실제 브라우저 환경의 API 통신에 활용했다.
+
+## 23. Frontend Quality Check
+
+### ESLint
+
+```powershell
+npm.cmd run lint
+```
+
+### TypeScript
+
+```powershell
+npx.cmd tsc --noEmit
+```
+
+### Production Build
+
+```powershell
+npm.cmd run build
+```
+
+로컬 코드 검사와 Production Build를 완료했다.
+
+각 명령어의 상세 실행 로그 및 빌드 시간은 별도로 기록하지 않았다.
+
+## 24. Git Ignore Configuration
+
+프론트엔드 개발 환경의 의존성, 빌드 결과물 및 로컬 환경변수 파일을 Git에서 제외했다.
+
+```gitignore
+# Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.env*
+!frontend/.env.example
+frontend/*.tsbuildinfo
+```
+
+Next.js에서 생성한 frontend/.gitignore의 환경변수 제외 규칙도 함께 확인해야 한다.
+
+필요한 경우 다음 예외 규칙을 추가한다.
+
+```gitignore
+!.env.example
+```
+
+### Environment Example
+
+File: frontend/.env.example
+
+```dotenv
+NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
+```
+
+실제 로컬 환경 설정 대신 예시 파일을 공유하도록 구성했다.
+
+## 25. Docker Build Context Optimization
+
+기존 백엔드 Docker 이미지에 불필요한 프론트엔드 파일이 포함되지 않도록 .dockerignore를 수정했다.
+
+```dockerignore
+# Frontend excluded from backend Docker image
+frontend/
+```
+
+### Advantages
+
+- Docker Build Context 크기 감소
+- node_modules 포함 방지
+- Next.js 빌드 결과물 포함 방지
+- 백엔드와 프론트엔드 빌드 환경 분리
+- 불필요한 파일 복사 방지
+
+현재는 백엔드 전용 Dockerfile을 유지하며 프론트엔드 컨테이너 및 배포 환경은 이후 별도로 구성한다.
+
+## 26. AWS Cloud Backend Integration
+
+로컬 백엔드 연결을 완료한 이후 AWS EC2 운영 백엔드와 연결했다.
+
+```dotenv
+NEXT_PUBLIC_API_BASE_URL=https://tripcs.duckdns.org
+```
+
+환경변수를 변경하고 Next.js 개발 서버에 반영했다.
+
+### Cloud Architecture
+
+```text
+Windows Browser
+    |
+Next.js localhost:3000
+    |
+HTTPS Request
+    |
+tripcs.duckdns.org
+    |
+AWS Security Group
+    |
+Nginx :443
+    |
+FastAPI :8000
+    |
+CORSMiddleware
+    |
+PostgreSQL / Redis
+```
+
+Day34에서 발급한 TLS 인증서와 CORS 구성을 활용하여 실제 프론트엔드에서 원격 API 연결을 검증했다.
+
+## 27. Incident — Cloud API Timeout
+
+AWS 백엔드로 API 주소를 변경한 이후 다음 오류가 발생했다.
+
+```text
+signal timed out
+```
+
+### Analysis
+
+API Client에 설정한 AbortSignal.timeout(10000)에 의해 제한 시간 내 응답을 받지 못한 요청이 취소되었다.
+
+### Root Cause
+
+AWS EC2 인스턴스가 중지되어 있었다.
+
+### Solution
+
+AWS 콘솔에서 EC2 인스턴스를 시작했다.
+
+### Public IPv4 Change
+
+| Day | Public IPv4 |
+|---|---|
+| Day33 | 3.106.54.5 |
+| Day34 | 13.239.3.40 |
+| Day35 | 43.220.4.48 |
+
+퍼블릭 IP 주소가 변경되었지만 DuckDNS 도메인은 기존 주소를 유지했다.
+
+프론트엔드 코드에서 새로운 IP 주소를 직접 지정하지 않고 동일한 HTTPS 도메인을 사용했다.
+
+### Result
+
+AWS EC2 시작 이후 원격 백엔드 연결에 성공했다.
+
+Timeout 설정을 변경하거나 CORS 정책을 완화하지 않고 서버 실행 환경 문제를 해결했다.
+
+DDNS 갱신 로그 및 운영 이미지 Git Revision은 이번 연동 과정에서 별도로 확인하지 않았다.
+
+## 28. Local and Cloud Environment Separation
+
+| Component | Local Development | Cloud Integration |
+|---|---|---|
+| Next.js | Required | Required |
+| Local FastAPI | Required | Not required |
+| Docker Desktop | Required for local dependencies | Not required |
+| AWS EC2 | Not required | Required |
+| API URL | http://127.0.0.1:8000 | https://tripcs.duckdns.org |
+
+평소 개발에서는 로컬 백엔드를 활용하고 원격 통합 테스트가 필요할 때 AWS EC2를 실행하는 방식을 선택했다.
+
+이를 통해 클라우드 서버 사용 시간을 줄일 수 있다.
+
+EC2 중지 상태에서도 스토리지 등 일부 AWS 리소스 비용이 발생할 수 있으므로 비용 관리는 별도로 필요하다.
+
+## 29. Frontend CI Design
+
+기존 백엔드 CI/CD와 별도로 프론트엔드 품질 검사 워크플로를 설계했다.
+
+```text
+GitHub Push
+    |
+Frontend CI
+    |
+    +-- Checkout
+    +-- Setup Node.js
+    +-- npm ci
+    +-- ESLint
+    +-- Next.js Type Generation
+    +-- TypeScript Check
+    +-- Production Build
+```
+
+프론트엔드 CI에서는 실제 AWS 서버 연결을 요구하지 않도록 설계했다.
+
+프론트엔드 배포는 이후 별도 단계에서 구현할 예정이다.
+
+## 30. Node.js Version Management
+
+로컬에서 사용하는 Node.js 버전을 CI에서도 사용할 수 있도록 .nvmrc 파일을 생성하는 방식을 선택했다.
+
+```powershell
+cd frontend
+
+(node -p "process.versions.node") |
+    Set-Content -Encoding ascii .nvmrc
+```
+
+Node.js 버전을 명시적으로 관리하여 로컬 및 CI 실행 환경의 차이를 줄인다.
+
+## 31. Frontend GitHub Actions Workflow
+
+File: .github/workflows/frontend-ci.yml
+
+다음은 Day35에서 설계한 워크플로이다.
+
+```yaml
+name: Frontend CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/frontend-ci.yml"
+
+  pull_request:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/frontend-ci.yml"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-check:
+    name: Frontend Quality Check
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      NEXT_PUBLIC_API_BASE_URL: "http://127.0.0.1:8000"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Generate Next.js types
+        run: npx --no-install next typegen
+
+      - name: Run TypeScript check
+        run: npx --no-install tsc --noEmit
+
+      - name: Build Next.js application
+        run: npm run build
+```
+
+### CI Features
+
+- 프론트엔드 변경 경로 기반 실행
+- Push 및 Pull Request 검증
+- 수동 실행 지원
+- 최소 GitHub Token 권한
+- Node.js 버전 관리
+- npm 다운로드 캐시 활용
+- package-lock.json 기반 의존성 설치
+- ESLint 검사
+- TypeScript 검사
+- Production Build 검사
+- 작업 실행 시간 제한
+
+실제 워크플로 파일 등록 및 GitHub Actions 성공 여부는 최종 확인이 필요하다.
+
+## 32. npm install vs npm ci
+
+| Feature | npm install | npm ci |
+|---|---|---|
+| General Development | Yes | Possible |
+| CI Environment | Possible | Recommended |
+| Lockfile Required | No | Yes |
+| Lockfile Modification | Possible | No |
+| Existing node_modules Removal | Not guaranteed | Yes |
+
+CI에서는 package-lock.json을 기준으로 일관된 의존성 환경을 구성하기 위해 npm ci를 사용한다.
+
+## 33. Git Version Control
+
+### Planned Commit
+
+```powershell
+cd D:\coding\trip_planner
+
+git add frontend .gitignore .dockerignore .github/workflows/frontend-ci.yml
+
+git --no-pager diff --cached --stat
+
+git commit -m "Day35: Initialize Next.js frontend and CI pipeline"
+
+git push origin main
+```
+
+Git 등록 전 다음 항목이 포함되지 않았는지 확인한다.
+
+- node_modules
+- .next
+- .env.local
+- 기타 비밀값 파일
+
+Day35의 GitHub Push 및 CI 결과는 추가 확인이 필요하다.
+
+## 34. Final Architecture
+
+```text
+TripCS Monorepo
+    |
+    +-- Frontend
+    |      |
+    |      Next.js
+    |      React
+    |      TypeScript
+    |      Tailwind CSS
+    |      |
+    |      API Client
+    |
+    +-- Backend
+           |
+           FastAPI
+           PostgreSQL
+           Redis
+
+Development Environment
+    |
+    +-- Local API
+    |
+    +-- AWS HTTPS API
+
+CI Architecture
+    |
+    +-- Backend CI/CD
+    |      pytest
+    |      Docker Build
+    |      Trivy Scan
+    |      GHCR
+    |      EC2 Auto Deploy
+    |
+    +-- Frontend CI
+           npm ci
+           ESLint
+           TypeScript
+           Next.js Build
+```
+
+## 35. Final Verification
+
+| Test | Result |
+|---|---|
+| Node.js Development Environment | PASSED |
+| Next.js Initialization | PASSED |
+| Next.js Development Server | PASSED |
+| TypeScript Response Types | IMPLEMENTED |
+| Common API Client | IMPLEMENTED |
+| React HealthStatus Component | PASSED |
+| Tailwind CSS Main Page | PASSED |
+| HTTP 503 Error Handling | PASSED |
+| Request Timeout Handling | PASSED |
+| Local FastAPI Integration | PASSED |
+| Local Database Integration | PASSED |
+| Local Redis Integration | PASSED |
+| Browser CORS Integration | PASSED |
+| ESLint | PASSED — self-reported |
+| TypeScript Check | PASSED — self-reported |
+| Production Build | PASSED — self-reported |
+| Git Ignore Configuration | COMPLETED — self-reported |
+| Docker Ignore Configuration | COMPLETED — self-reported |
+| AWS HTTPS API Integration | PASSED — self-reported |
+| Frontend CI Design | COMPLETED |
+| Frontend GitHub Push | Pending Verification |
+| Frontend GitHub Actions | Pending Verification |
+
+## 36. Limitations & Future Improvements
+
+- 프론트엔드 전용 CI 실제 실행 검증
+- API Client 런타임 응답 검증
+- HTTP 204 No Content 응답 처리
+- API 오류 응답 본문 파싱
+- 서비스별 Readiness 실패 상태 표시
+- 사용자 친화적인 오류 메시지
+- JWT Authorization Header 자동 처리
+- 로그인 상태 관리
+- 회원가입 및 로그인 UI
+- 공통 Navbar 및 Layout
+- 여행 관리 페이지
+- 프론트엔드 단위 및 통합 테스트
+- 운영 환경 API 주소 필수 검증
+- 프론트엔드 Production Deployment
+- Day34 TLS 인증서 자동 갱신 모의 테스트 최종 확인
+
+현재 구현한 UI는 개발 및 API 연동 검증을 위한 초기 화면이며 완성된 여행 관리 서비스는 아니다.
+
+## 37. What I Learned
+
+Day35에서는 기존 FastAPI 백엔드에 연결할 Next.js 프론트엔드 개발 환경을 구축했다.
+
+React 컴포넌트, TypeScript 타입, Tailwind CSS, 환경변수 관리 및 Fetch API 기반 HTTP 통신을 학습했다.
+
+공통 API Client를 구현하여 HTTP 오류, Timeout 및 JSON 응답을 일관된 방식으로 처리할 수 있도록 구성했다.
+
+React useState를 활용하여 API 요청의 로딩, 성공 및 실패 상태를 화면에 표시했다.
+
+초기 로컬 연결 과정에서 HTTP 503 오류가 발생했으며 Docker 실행 환경을 복구하여 해결했다.
+
+AWS 원격 연결 과정에서는 EC2 인스턴스 중지로 Timeout 오류가 발생했으며 인스턴스를 시작하여 HTTPS API 연결에 성공했다.
+
+기존 백엔드에서 구현했던 Healthcheck, HTTPS, CORS, DDNS 기능을 실제 프론트엔드 통신에 활용했다.
+
+# Day36 — Common Layout, Navigation & Routing
+
+## 1. 학습 목표
+
+- Next.js App Router 기반 페이지 구조 설계
+- Root Layout을 활용한 공통 UI 구성
+- 재사용 가능한 Navbar 및 Footer 구현
+- Next.js Link 기반 페이지 이동
+- usePathname을 활용한 활성 메뉴 관리
+- React useState 기반 모바일 메뉴 구현
+- Tailwind CSS 반응형 디자인
+- React Props 기반 컴포넌트 재사용
+- 페이지별 Metadata 설정
+- Suspense 기반 Fallback UI 구성
+- 사용자 정의 404 페이지 구현
+- 웹 접근성을 고려한 Navigation 설계
+- 개발 및 Production 환경 검증
+- 기존 FastAPI 연동 기능 유지
+
+## 2. 기술 스택
+
+| Technology | Purpose |
+|---|---|
+| Next.js | 프론트엔드 웹 프레임워크 |
+| React | 컴포넌트 기반 UI |
+| TypeScript | 정적 타입 검사 |
+| Tailwind CSS | 스타일링 및 반응형 디자인 |
+| Next.js App Router | 파일 시스템 기반 라우팅 |
+| Next.js Link | 클라이언트 사이드 내비게이션 |
+| usePathname | 현재 URL 경로 확인 |
+| useState | 모바일 메뉴 상태 관리 |
+| Suspense | 렌더링 대기 상태 처리 |
+| FastAPI | 백엔드 REST API |
+| ESLint | 코드 품질 검사 |
+| GitHub Actions | CI 자동화 |
+
+## 3. Development Environment
+
+Day35에서 구축한 Next.js 개발 환경을 그대로 활용했다.
+
+```powershell
+cd D:\coding\trip_planner\frontend
+
+npm.cmd run dev -- --hostname 127.0.0.1
+```
+
+Frontend URL:
+
+```text
+http://localhost:3000
+```
+
+Local Backend URL:
+
+```text
+http://127.0.0.1:8000
+```
+
+File: frontend/.env.local
+
+```dotenv
+NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
+```
+
+Day36은 페이지 구조와 UI 개발 중심이므로 AWS EC2 실행 없이 개발할 수 있도록 구성했다.
+
+기존 HealthStatus API 연결 테스트가 필요한 경우에만 로컬 백엔드와 의존 서비스를 실행한다.
+
+## 4. Project Structure
+
+```text
+frontend/
+├── public/
+├── src/
+│   ├── app/
+│   │   ├── layout.tsx
+│   │   ├── page.tsx
+│   │   ├── globals.css
+│   │   ├── not-found.tsx
+│   │   ├── login/
+│   │   │   └── page.tsx
+│   │   ├── register/
+│   │   │   └── page.tsx
+│   │   ├── trips/
+│   │   │   └── page.tsx
+│   │   └── favorites/
+│   │       └── page.tsx
+│   ├── components/
+│   │   ├── Navbar.tsx
+│   │   ├── Footer.tsx
+│   │   ├── PagePlaceholder.tsx
+│   │   └── HealthStatus.tsx
+│   ├── lib/
+│   │   └── api.ts
+│   └── types/
+│       └── health.ts
+├── package.json
+├── package-lock.json
+└── tsconfig.json
+```
+
+### Directory Responsibilities
+
+| Directory | Responsibility |
+|---|---|
+| app | 페이지 및 라우팅 |
+| components | 재사용 가능한 UI 컴포넌트 |
+| lib | 공통 API 및 유틸리티 로직 |
+| types | TypeScript 데이터 타입 정의 |
+| public | 정적 리소스 |
+
+기존 Day35에서 구현한 API Client, HealthStatus 및 API 응답 타입을 유지하면서 공통 UI 구조를 추가했다.
+
+## 5. Common Layout Architecture
+
+기존에는 메인 페이지 내부에서 Header와 Footer를 직접 관리했다.
+
+페이지가 증가할 경우 동일한 Header와 Footer 코드가 반복되는 문제가 발생할 수 있다.
+
+이를 해결하기 위해 Next.js Root Layout을 활용했다.
+
+```text
+RootLayout
+    |
+    +-- Navbar
+    |
+    +-- main
+    |     |
+    |     +-- children
+    |           |
+    |           +-- Home
+    |           +-- Login
+    |           +-- Register
+    |           +-- Trips
+    |           +-- Favorites
+    |           +-- NotFound
+    |
+    +-- Footer
+```
+
+### Advantages
+
+- 공통 UI 코드 중복 제거
+- 일관된 페이지 디자인
+- 컴포넌트 재사용
+- 유지보수성 향상
+- 페이지 추가 시 공통 레이아웃 자동 적용
+- 클라이언트 사이드 페이지 이동 시 공유 레이아웃 유지
+
+## 6. Navbar Component
+
+File: frontend/src/components/Navbar.tsx
+
+```tsx
+"use client";
+
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import { useState } from "react";
+
+const navigation = [
+  { name: "홈", href: "/" },
+  { name: "내 여행", href: "/trips" },
+  { name: "즐겨찾기", href: "/favorites" },
+  { name: "로그인", href: "/login" },
+  { name: "회원가입", href: "/register" },
+];
+
+export default function Navbar() {
+  const pathname = usePathname();
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  function isActive(href: string) {
+    if (href === "/") {
+      return pathname === "/";
+    }
+
+    return (
+      pathname === href ||
+      pathname.startsWith(`${href}/`)
+    );
+  }
+
+  function linkClass(href: string) {
+    if (href === "/register") {
+      return isActive(href)
+        ? "rounded-lg bg-blue-500 px-4 py-2 font-semibold text-white"
+        : "rounded-lg bg-blue-600 px-4 py-2 font-semibold text-white hover:bg-blue-500";
+    }
+
+    return `rounded-lg px-3 py-2 text-sm font-medium transition ${
+      isActive(href)
+        ? "bg-slate-800 text-blue-400"
+        : "text-slate-300 hover:bg-slate-800 hover:text-white"
+    }`;
+  }
+
+  return (
+    <header className="sticky top-0 z-50 border-b border-slate-800 bg-slate-900 text-white">
+      <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
+        <Link
+          href="/"
+          onClick={() => setMenuOpen(false)}
+          className="text-2xl font-bold tracking-tight"
+        >
+          Trip<span className="text-blue-400">CS</span>
+        </Link>
+
+        <nav
+          aria-label="주 메뉴"
+          className="hidden items-center gap-2 md:flex"
+        >
+          {navigation.map((item) => (
+            <Link
+              key={item.href}
+              href={item.href}
+              className={linkClass(item.href)}
+              aria-current={
+                isActive(item.href) ? "page" : undefined
+              }
+            >
+              {item.name}
+            </Link>
+          ))}
+        </nav>
+
+        <button
+          type="button"
+          aria-label={menuOpen ? "메뉴 닫기" : "메뉴 열기"}
+          aria-expanded={menuOpen}
+          aria-controls="mobile-menu"
+          onClick={() => setMenuOpen((prev) => !prev)}
+          className="rounded-lg border border-slate-700 px-3 py-2 text-sm md:hidden"
+        >
+          {menuOpen ? "닫기 ✕" : "메뉴 ☰"}
+        </button>
+      </div>
+
+      <nav
+        id="mobile-menu"
+        aria-label="모바일 메뉴"
+        hidden={!menuOpen}
+        className="space-y-2 border-t border-slate-800 px-6 py-4 md:hidden"
+      >
+        {navigation.map((item) => (
+          <Link
+            key={item.href}
+            href={item.href}
+            className={`block ${linkClass(item.href)}`}
+            onClick={() => setMenuOpen(false)}
+            aria-current={
+              isActive(item.href) ? "page" : undefined
+            }
+          >
+            {item.name}
+          </Link>
+        ))}
+      </nav>
+    </header>
+  );
+}
+```
+
+### Navbar Features
+
+- 공통 TripCS 브랜드 표시
+- 메뉴 데이터 배열 관리
+- Next.js Link 기반 페이지 이동
+- 현재 페이지 활성 메뉴 강조
+- 하위 경로에 대한 메뉴 활성화
+- 모바일 메뉴 열기 및 닫기
+- 모바일 메뉴 선택 후 자동 닫힘
+- Sticky Header
+- 웹 접근성 속성 적용
+
+## 7. Data-Driven Navigation
+
+메뉴를 개별적으로 하드코딩하지 않고 배열로 관리했다.
+
+```tsx
+const navigation = [
+  { name: "홈", href: "/" },
+  { name: "내 여행", href: "/trips" },
+  { name: "즐겨찾기", href: "/favorites" },
+  { name: "로그인", href: "/login" },
+  { name: "회원가입", href: "/register" },
+];
+```
+
+배열의 map 함수를 통해 메뉴를 렌더링한다.
+
+```tsx
+{navigation.map((item) => (
+  <Link
+    key={item.href}
+    href={item.href}
+  >
+    {item.name}
+  </Link>
+))}
+```
+
+PC와 모바일 메뉴에서 동일한 배열을 사용함으로써 메뉴 정의의 중복을 줄였다.
+
+향후 사용자 인증 상태에 따라 메뉴를 변경할 수 있도록 확장할 예정이다.
+
+## 8. Next.js Link
+
+Next.js 내부 페이지 이동에는 Link 컴포넌트를 사용했다.
+
+```tsx
+import Link from "next/link";
+
+<Link href="/trips">
+  내 여행
+</Link>
+```
+
+일반적인 내부 페이지 이동에서 전체 HTML 문서를 새로 로드하는 대신 클라이언트 사이드 내비게이션을 활용할 수 있다.
+
+### Comparison
+
+| Feature | HTML a | Next.js Link |
+|---|---|---|
+| 기본 페이지 이동 | 가능 | 가능 |
+| Next.js 클라이언트 사이드 라우팅 | 일반적으로 사용하지 않음 | 지원 |
+| Next.js 공유 레이아웃 유지 | 전체 문서 이동 시 유지되지 않음 | 내부 라우팅에서 유지 가능 |
+| Next.js Prefetch 지원 | 기본 기능 없음 | 지원 |
+
+Prefetch의 실제 동작은 라우트 유형, 실행 환경 및 Next.js 설정에 따라 달라질 수 있다.
+
+## 9. usePathname
+
+현재 URL 경로를 확인하기 위해 usePathname Hook을 사용했다.
+
+```tsx
+import { usePathname } from "next/navigation";
+
+const pathname = usePathname();
+```
+
+예를 들어 현재 URL이 다음과 같다면:
+
+```text
+http://localhost:3000/trips
+```
+
+pathname은 다음 값을 반환한다.
+
+```text
+/trips
+```
+
+현재 경로를 기준으로 메뉴의 활성 상태를 판단하도록 구현했다.
+
+## 10. Active Navigation Logic
+
+```tsx
+function isActive(href: string) {
+  if (href === "/") {
+    return pathname === "/";
+  }
+
+  return (
+    pathname === href ||
+    pathname.startsWith(`${href}/`)
+  );
+}
+```
+
+### Active Route Examples
+
+| Current Path | Menu href | Active |
+|---|---|---|
+| / | / | true |
+| /trips | / | false |
+| /trips | /trips | true |
+| /trips/123 | /trips | true |
+| /trips/123/schedules | /trips | true |
+| /trips-new | /trips | false |
+| /login | /trips | false |
+
+홈 경로는 별도의 정확한 일치 조건을 사용했다.
+
+하위 경로는 슬래시를 포함하여 비교함으로써 유사한 문자열을 가진 다른 경로가 잘못 활성화되는 문제를 방지했다.
+
+여행 상세 및 일정 페이지는 향후 구현할 예정이며 현재 코드는 해당 하위 경로를 고려한 설계이다.
+
+## 11. Dynamic Styling
+
+현재 페이지의 메뉴에 서로 다른 Tailwind CSS 클래스를 적용했다.
+
+```tsx
+isActive(href)
+  ? "bg-slate-800 text-blue-400"
+  : "text-slate-300 hover:bg-slate-800 hover:text-white"
+```
+
+조건부 스타일링을 통해 사용자가 현재 위치한 페이지를 쉽게 확인할 수 있도록 구성했다.
+
+회원가입 메뉴에는 별도의 강조 버튼 스타일을 적용했다.
+
+## 12. React State Management
+
+모바일 메뉴 상태는 React useState를 사용하여 관리했다.
+
+```tsx
+const [menuOpen, setMenuOpen] = useState(false);
+```
+
+| State | Meaning |
+|---|---|
+| false | 모바일 메뉴 닫힘 |
+| true | 모바일 메뉴 열림 |
+
+이전 상태를 기반으로 다음 상태를 설정하기 위해 함수형 업데이트를 사용했다.
+
+```tsx
+setMenuOpen((prev) => !prev);
+```
+
+모바일 메뉴 내부에서 페이지를 선택하면 메뉴를 닫도록 구성했다.
+
+```tsx
+onClick={() => setMenuOpen(false)}
+```
+
+현재 구현은 메뉴 링크를 직접 클릭하는 경우의 닫힘 처리를 제공한다.
+
+브라우저 뒤로 가기, 외부 컴포넌트에서의 경로 변경, 화면 크기 전환 등에 따른 메뉴 상태 초기화는 필요에 따라 추가 개선할 수 있다.
+
+## 13. Client Component Boundary
+
+Navbar는 useState, usePathname 및 클릭 이벤트를 사용하므로 Client Component로 정의했다.
+
+```tsx
+"use client";
+```
+
+반면 Footer와 PagePlaceholder는 상태 관리 및 브라우저 이벤트 처리를 직접 구현하지 않으므로 Server Component로 유지했다.
+
+| Component | Type | Reason |
+|---|---|---|
+| Navbar | Client | 경로 및 모바일 메뉴 상태 관리 |
+| Footer | Server | 정적인 공통 UI |
+| PagePlaceholder | Server | Props 기반 UI 출력 |
+| HealthStatus | Client | API 요청 및 상태 관리 |
+| RootLayout | Server | 공통 레이아웃 및 Metadata |
+| Home | Server | 메인 페이지 구성 |
+
+필요한 부분만 Client Component로 분리하여 불필요한 클라이언트 JavaScript 증가를 줄이는 구조를 선택했다.
+
+Client Component 역시 초기 페이지 로딩 시 서버에서 미리 렌더링될 수 있다.
+
+## 14. Responsive Design
+
+Tailwind CSS의 반응형 클래스를 활용하여 PC와 모바일 화면을 지원했다.
+
+### Desktop Navigation
+
+```tsx
+className="hidden items-center gap-2 md:flex"
+```
+
+### Mobile Navigation
+
+```tsx
+className="md:hidden"
+```
+
+Tailwind 기본 md 브레이크포인트는 48rem이며 일반적인 기본 설정에서는 768px에 해당한다.
+
+| Screen Width | Desktop Menu | Mobile Menu Button |
+|---|---|---|
+| Below 768px | Hidden | Visible |
+| 768px and above | Visible | Hidden |
+
+모바일 우선 방식의 반응형 디자인을 활용하여 별도의 모바일 페이지를 만들지 않고 동일한 컴포넌트를 재사용했다.
+
+## 15. Web Accessibility
+
+웹 접근성을 개선하기 위해 의미 있는 HTML 요소와 ARIA 속성을 사용했다.
+
+```tsx
+<nav aria-label="주 메뉴">
+```
+
+```tsx
+aria-expanded={menuOpen}
+```
+
+```tsx
+aria-controls="mobile-menu"
+```
+
+```tsx
+aria-current={
+  isActive(item.href) ? "page" : undefined
+}
+```
+
+| Attribute | Purpose |
+|---|---|
+| aria-label | 메뉴 및 버튼의 접근 가능한 이름 |
+| aria-expanded | 메뉴 열림 및 닫힘 상태 |
+| aria-controls | 버튼이 제어하는 요소 지정 |
+| aria-current | 현재 페이지 또는 활성 메뉴 표시 |
+| hidden | 닫힌 모바일 메뉴 숨김 |
+| aria-hidden | 장식용 아이콘을 접근성 트리에서 제외 |
+
+현재는 기본적인 접근성 속성을 적용한 단계이다.
+
+스크린 리더 검증, 키보드 탐색 테스트 및 세부적인 접근성 개선은 이후 수행할 예정이다.
+
+하위 경로에서 메뉴 그룹을 강조하는 경우에는 aria-current의 의미를 실제 현재 페이지와 구분하여 개선할 수 있다.
+
+## 16. Sticky Header
+
+```tsx
+className="sticky top-0 z-50"
+```
+
+| Class | Purpose |
+|---|---|
+| sticky | 스크롤 시 지정된 위치에 고정되는 동작 |
+| top-0 | 상단 기준 위치 설정 |
+| z-50 | 다른 UI 요소와의 쌓임 순서 제어 |
+
+페이지를 스크롤하더라도 주요 메뉴를 이용할 수 있도록 구성했다.
+
+## 17. Footer Component
+
+File: frontend/src/components/Footer.tsx
+
+```tsx
+import Link from "next/link";
+
+export default function Footer() {
+  return (
+    <footer className="border-t border-slate-200 bg-white">
+      <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-6 py-8 sm:flex-row">
+        <div>
+          <Link
+            href="/"
+            className="text-lg font-bold text-slate-900"
+          >
+            Trip<span className="text-blue-600">CS</span>
+          </Link>
+
+          <p className="mt-1 text-sm text-slate-500">
+            Your Travel Companion
+          </p>
+        </div>
+
+        <div className="text-center text-sm text-slate-500 sm:text-right">
+          <p>Built with FastAPI &amp; Next.js</p>
+
+          <p className="mt-1">
+            © 2026 TripCS
+          </p>
+        </div>
+      </div>
+    </footer>
+  );
+}
+```
+
+Footer를 별도의 공통 컴포넌트로 분리하여 모든 페이지에서 동일한 서비스 정보를 제공한다.
+
+## 18. Root Layout
+
+File: frontend/src/app/layout.tsx
+
+```tsx
+import type { Metadata } from "next";
+import { Suspense } from "react";
+
+import Navbar from "@/components/Navbar";
+import Footer from "@/components/Footer";
+
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: {
+    default: "TripCS",
+    template: "%s | TripCS",
+  },
+  description:
+    "Plan your trips, organize schedules, and discover new places.",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html lang="ko">
+      <body className="flex min-h-screen flex-col bg-slate-50 text-slate-900 antialiased">
+        <Suspense
+          fallback={
+            <header className="bg-slate-900 px-6 py-4 text-2xl font-bold text-white">
+              TripCS
+            </header>
+          }
+        >
+          <Navbar />
+        </Suspense>
+
+        <main className="flex-1">
+          {children}
+        </main>
+
+        <Footer />
+      </body>
+    </html>
+  );
+}
+```
+
+### Root Layout Responsibilities
+
+- HTML 문서 구조 정의
+- 문서 기본 언어 설정
+- 공통 Metadata 설정
+- 전역 CSS 적용
+- Navbar 렌더링
+- 현재 페이지 children 렌더링
+- Footer 렌더링
+- 공통 화면 높이 관리
+
+## 19. React Children
+
+Root Layout은 children을 통해 현재 페이지의 UI를 전달받는다.
+
+```tsx
+children: React.ReactNode
+```
+
+```tsx
+<main className="flex-1">
+  {children}
+</main>
+```
+
+페이지가 변경되더라도 공통 Navbar와 Footer를 반복적으로 작성할 필요가 없다.
+
+ReactNode는 JSX 요소뿐만 아니라 문자열, 숫자, null 등 React에서 렌더링할 수 있는 여러 종류의 값을 표현하는 타입이다.
+
+## 20. Flex Layout
+
+```tsx
+<body className="flex min-h-screen flex-col">
+```
+
+```tsx
+<main className="flex-1">
+```
+
+### Layout Structure
+
+```text
+Viewport
++-----------------------+
+| Navbar                |
++-----------------------+
+|                       |
+| Main Content          |
+| flex-1                |
+|                       |
++-----------------------+
+| Footer                |
++-----------------------+
+```
+
+main 영역이 남은 공간을 차지하도록 구성하여 콘텐츠가 적은 페이지에서도 Footer가 화면 하단에 위치할 수 있도록 했다.
+
+콘텐츠가 화면 높이보다 길어지면 문서 전체가 자연스럽게 늘어난다.
+
+## 21. React Suspense
+
+```tsx
+<Suspense fallback={<header>TripCS</header>}>
+  <Navbar />
+</Suspense>
+```
+
+Suspense는 하위 컴포넌트가 렌더링 과정에서 대기하는 경우 대체 UI를 제공할 수 있다.
+
+Day35에서 활성화된 Cache Components 설정과 향후 동적 여행 상세 경로에서 usePathname을 사용하는 경우를 고려하여 Navbar에 Suspense Boundary를 적용했다.
+
+Suspense가 모든 비동기 작업이나 모든 오류를 자동으로 처리하는 것은 아니다.
+
+일반적인 이벤트 핸들러 내부의 fetch 요청 상태는 기존 useState 및 예외 처리 방식으로 관리한다.
+
+## 22. Metadata Configuration
+
+Root Layout에 공통 Metadata를 정의했다.
+
+```tsx
+export const metadata: Metadata = {
+  title: {
+    default: "TripCS",
+    template: "%s | TripCS",
+  },
+  description:
+    "Plan your trips, organize schedules, and discover new places.",
+};
+```
+
+각 페이지에서는 개별 제목을 정의한다.
+
+```tsx
+export const metadata: Metadata = {
+  title: "로그인",
+};
+```
+
+### Expected Page Titles
+
+| Route | Browser Title |
+|---|---|
+| / | TripCS |
+| /login | 로그인 \| TripCS |
+| /register | 회원가입 \| TripCS |
+| /trips | 내 여행 \| TripCS |
+| /favorites | 즐겨찾기 \| TripCS |
+
+Metadata를 활용하여 브라우저 탭과 페이지 정보를 일관되게 관리한다.
+
+## 23. Global CSS
+
+File: frontend/src/app/globals.css
+
+```css
+@import "tailwindcss";
+
+:root {
+  --background: #f8fafc;
+  --foreground: #0f172a;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+```
+
+### Design Decisions
+
+- 라이트 테마를 기본 디자인으로 선택
+- 공통 배경 및 글자 색상 정의
+- 시스템 폰트 사용
+- 버튼 상태에 따른 커서 스타일 적용
+- 외부 웹폰트 다운로드에 대한 빌드 의존성 감소
+
+다크 모드 및 별도의 디자인 시스템은 향후 필요에 따라 추가할 예정이다.
+
+## 24. Main Page Refactoring
+
+File: frontend/src/app/page.tsx
+
+```tsx
+import Link from "next/link";
+import HealthStatus from "@/components/HealthStatus";
+
+const features = [
+  {
+    title: "내 여행",
+    description: "여행을 만들고 일정을 관리하세요.",
+    icon: "✈️",
+    href: "/trips",
+  },
+  {
+    title: "즐겨찾기",
+    description: "가보고 싶은 장소를 저장하세요.",
+    icon: "📍",
+    href: "/favorites",
+  },
+];
+
+export default function Home() {
+  return (
+    <div className="mx-auto max-w-6xl px-6 py-16 sm:py-20">
+      <section className="text-center">
+        <span className="inline-block rounded-full bg-blue-100 px-4 py-2 text-sm font-medium text-blue-700">
+          Your Travel Companion
+        </span>
+
+        <h1 className="mt-6 text-4xl font-bold tracking-tight text-slate-900 sm:text-5xl">
+          Plan your next trip.
+        </h1>
+
+        <p className="mx-auto mt-5 max-w-xl leading-relaxed text-slate-500">
+          여행을 계획하고 일정을 관리하며 새로운 장소를 발견하세요.
+          TripCS와 함께 다음 여행을 시작해 보세요.
+        </p>
+
+        <div className="mt-8 flex flex-wrap justify-center gap-3">
+          <Link
+            href="/trips"
+            className="rounded-lg bg-blue-600 px-6 py-3 font-semibold text-white transition hover:bg-blue-700"
+          >
+            여행 시작하기
+          </Link>
+
+          <Link
+            href="/login"
+            className="rounded-lg border border-slate-300 bg-white px-6 py-3 font-semibold text-slate-700 transition hover:bg-slate-100"
+          >
+            로그인
+          </Link>
+        </div>
+      </section>
+
+      <section className="mx-auto mt-14 grid max-w-3xl gap-4 sm:grid-cols-2">
+        {features.map((feature) => (
+          <Link
+            key={feature.href}
+            href={feature.href}
+            className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm transition hover:-translate-y-1 hover:shadow-md"
+          >
+            <span className="text-3xl" aria-hidden="true">
+              {feature.icon}
+            </span>
+
+            <h2 className="mt-4 text-xl font-bold text-slate-900">
+              {feature.title}
+            </h2>
+
+            <p className="mt-2 text-sm text-slate-500">
+              {feature.description}
+            </p>
+
+            <span className="mt-4 inline-block text-sm font-semibold text-blue-600">
+              바로가기 →
+            </span>
+          </Link>
+        ))}
+      </section>
+
+      <section className="mt-14 flex justify-center">
+        <HealthStatus />
+      </section>
+    </div>
+  );
+}
+```
+
+### Main Page Improvements
+
+- 기존 Header 및 Footer 중복 제거
+- 여행 시작 버튼 추가
+- 로그인 바로가기 추가
+- 여행 관리 기능 카드 추가
+- 즐겨찾기 기능 카드 추가
+- 데이터 배열 기반 기능 카드 렌더링
+- 반응형 Grid Layout
+- 기존 HealthStatus 컴포넌트 유지
+
+## 25. Component Reusability
+
+로그인, 회원가입, 내 여행 및 즐겨찾기 페이지의 기본 UI를 하나의 컴포넌트로 관리하도록 구성했다.
+
+File: frontend/src/components/PagePlaceholder.tsx
+
+```tsx
+import Link from "next/link";
+
+interface PagePlaceholderProps {
+  title: string;
+  description: string;
+  icon: string;
+  developmentDay: number;
+}
+
+export default function PagePlaceholder({
+  title,
+  description,
+  icon,
+  developmentDay,
+}: PagePlaceholderProps) {
+  return (
+    <section className="mx-auto max-w-3xl px-6 py-20">
+      <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center shadow-sm">
+        <span className="text-5xl" aria-hidden="true">
+          {icon}
+        </span>
+
+        <h1 className="mt-6 text-3xl font-bold text-slate-900">
+          {title}
+        </h1>
+
+        <p className="mt-4 text-slate-500">
+          {description}
+        </p>
+
+        <div className="mt-6 inline-block rounded-full bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700">
+          Day{developmentDay} 구현 예정
+        </div>
+
+        <div className="mt-8">
+          <Link
+            href="/"
+            className="inline-block rounded-lg bg-slate-900 px-6 py-3 font-semibold text-white hover:bg-slate-700"
+          >
+            홈으로 돌아가기
+          </Link>
+        </div>
+      </div>
+    </section>
+  );
+}
+```
+
+공통 컴포넌트에 서로 다른 Props를 전달하여 페이지별 UI를 구성했다.
+
+## 26. React Props
+
+```tsx
+interface PagePlaceholderProps {
+  title: string;
+  description: string;
+  icon: string;
+  developmentDay: number;
+}
+```
+
+Props는 부모 컴포넌트가 자식 컴포넌트에 전달하는 입력 데이터이다.
+
+TypeScript interface를 활용하여 컴포넌트의 입력 구조를 명시했다.
+
+### Props vs State
+
+| Feature | Props | State |
+|---|---|---|
+| Data Source | 부모 컴포넌트 | 컴포넌트 내부 |
+| Modification | 읽기 전용으로 취급 | 상태 변경 함수 사용 |
+| Purpose | 컴포넌트에 입력 전달 | 동적인 UI 상태 관리 |
+| Example | title, description | menuOpen, loading |
+
+## 27. Login Page
+
+File: frontend/src/app/login/page.tsx
+
+```tsx
+import type { Metadata } from "next";
+import PagePlaceholder from "@/components/PagePlaceholder";
+
+export const metadata: Metadata = {
+  title: "로그인",
+};
+
+export default function LoginPage() {
+  return (
+    <PagePlaceholder
+      title="로그인"
+      description="TripCS 계정으로 로그인하세요."
+      icon="🔐"
+      developmentDay={37}
+    />
+  );
+}
+```
+
+Route:
+
+```text
+/login
+```
+
+현재는 로그인 페이지의 기본 UI만 구현했다.
+
+실제 로그인 Form 및 FastAPI 인증 API 연동은 Day37에서 진행한다.
+
+## 28. Register Page
+
+File: frontend/src/app/register/page.tsx
+
+```tsx
+import type { Metadata } from "next";
+import PagePlaceholder from "@/components/PagePlaceholder";
+
+export const metadata: Metadata = {
+  title: "회원가입",
+};
+
+export default function RegisterPage() {
+  return (
+    <PagePlaceholder
+      title="회원가입"
+      description="새로운 TripCS 계정을 만들어 보세요."
+      icon="👤"
+      developmentDay={37}
+    />
+  );
+}
+```
+
+Route:
+
+```text
+/register
+```
+
+회원가입 입력 Form과 API 연동은 Day37에서 구현할 예정이다.
+
+## 29. Trips Page
+
+File: frontend/src/app/trips/page.tsx
+
+```tsx
+import type { Metadata } from "next";
+import PagePlaceholder from "@/components/PagePlaceholder";
+
+export const metadata: Metadata = {
+  title: "내 여행",
+};
+
+export default function TripsPage() {
+  return (
+    <PagePlaceholder
+      title="내 여행"
+      description="나의 여행 계획과 일정을 관리하세요."
+      icon="✈️"
+      developmentDay={39}
+    />
+  );
+}
+```
+
+Route:
+
+```text
+/trips
+```
+
+향후 JWT 인증을 활용하여 사용자별 여행 목록 및 상세 정보를 표시할 예정이다.
+
+## 30. Favorites Page
+
+File: frontend/src/app/favorites/page.tsx
+
+```tsx
+import type { Metadata } from "next";
+import PagePlaceholder from "@/components/PagePlaceholder";
+
+export const metadata: Metadata = {
+  title: "즐겨찾기",
+};
+
+export default function FavoritesPage() {
+  return (
+    <PagePlaceholder
+      title="즐겨찾기"
+      description="저장한 여행 장소를 한곳에서 관리하세요."
+      icon="❤️"
+      developmentDay={43}
+    />
+  );
+}
+```
+
+Route:
+
+```text
+/favorites
+```
+
+즐겨찾기 API 연동 및 장소 목록 렌더링은 이후 구현할 예정이다.
+
+## 31. App Router Configuration
+
+Next.js App Router의 파일 시스템 기반 라우팅을 활용했다.
+
+| URL | File | Responsibility |
+|---|---|---|
+| / | app/page.tsx | 메인 페이지 |
+| /login | app/login/page.tsx | 로그인 |
+| /register | app/register/page.tsx | 회원가입 |
+| /trips | app/trips/page.tsx | 여행 관리 |
+| /favorites | app/favorites/page.tsx | 즐겨찾기 |
+| Unmatched Route | app/not-found.tsx | 오류 안내 |
+
+기존 FastAPI는 Router를 사용하여 REST API 경로를 관리하고 Next.js는 파일 시스템을 기반으로 프론트엔드 페이지 경로를 관리한다.
+
+두 라우팅 시스템은 서로 다른 역할을 담당한다.
+
+## 32. Custom 404 Page
+
+File: frontend/src/app/not-found.tsx
+
+```tsx
+import Link from "next/link";
+
+export default function NotFound() {
+  return (
+    <section className="mx-auto max-w-3xl px-6 py-24 text-center">
+      <p className="text-7xl font-bold text-blue-600 sm:text-9xl">
+        404
+      </p>
+
+      <h1 className="mt-6 text-3xl font-bold text-slate-900">
+        페이지를 찾을 수 없습니다.
+      </h1>
+
+      <p className="mt-4 text-slate-500">
+        요청하신 페이지가 존재하지 않거나 이동되었을 수 있습니다.
+      </p>
+
+      <Link
+        href="/"
+        className="mt-8 inline-block rounded-lg bg-blue-600 px-6 py-3 font-semibold text-white transition hover:bg-blue-700"
+      >
+        홈으로 돌아가기
+      </Link>
+    </section>
+  );
+}
+```
+
+### Features
+
+- 존재하지 않는 페이지에 대한 안내
+- 서비스 디자인과 일관된 오류 화면
+- 홈 페이지 복귀 기능
+- 공통 레이아웃 활용
+
+404 UI가 표시되더라도 스트리밍 렌더링 상황에 따라 실제 HTTP 상태 코드가 달라질 수 있으므로 상태 코드 검증을 별도로 수행한다.
+
+## 33. Backend Integration Compatibility
+
+Day35에서 구현한 다음 파일을 그대로 유지했다.
+
+```text
+components/HealthStatus.tsx
+lib/api.ts
+types/health.ts
+```
+
+메인 페이지에서 기존 HealthStatus 컴포넌트를 재사용했다.
+
+```tsx
+<HealthStatus />
+```
+
+따라서 기존 환경변수 기반 API 주소 관리와 백엔드 Readiness 확인 기능을 유지하는 구조이다.
+
+### Architecture
+
+```text
+Browser
+    |
+Next.js
+    |
+    +-- Root Layout
+    +-- Navbar
+    +-- Page Components
+    +-- Footer
+    |
+HealthStatus
+    |
+Common API Client
+    |
+FastAPI
+    |
+PostgreSQL / Redis
+```
+
+기존 백엔드 코드를 변경하지 않고 프론트엔드 UI 구조를 확장했다.
+
+Day36 변경 이후 HealthStatus의 실제 API 응답 재검증은 별도로 확인한다.
+
+## 34. Development UI Verification
+
+다음 페이지의 화면이 정상적으로 표시되는 것을 확인했다.
+
+| Route | UI Result |
+|---|---|
+| / | PASSED |
+| /login | PASSED |
+| /register | PASSED |
+| /trips | PASSED |
+| /favorites | PASSED |
+| /invalid-page | PASSED |
+
+화면 렌더링 검증은 개발 환경에서 확인한 결과를 기준으로 기록했다.
+
+개별 테스트 로그 및 상세 브라우저 검사 결과는 별도로 기록하지 않았다.
+
+## 35. HTTP Routing Verification
+
+Windows PowerShell에서 각 페이지의 HTTP 응답 상태를 확인한다.
+
+```powershell
+$paths = @(
+    "/",
+    "/login",
+    "/register",
+    "/trips",
+    "/favorites",
+    "/invalid-page"
+)
+
+foreach ($path in $paths) {
+    $status = curl.exe -s -o NUL -w "%{http_code}" "http://localhost:3000$path"
+    Write-Host "$path -> $status"
+}
+```
+
+### Expected Result
+
+```text
+/ -> 200
+/login -> 200
+/register -> 200
+/trips -> 200
+/favorites -> 200
+/invalid-page -> 404
+```
+
+실제 HTTP 상태 코드 결과는 별도 검증이 필요하다.
+
+## 36. Responsive UI Verification
+
+브라우저 개발자 도구를 활용하여 모바일 환경을 테스트한다.
+
+```text
+F12
+Ctrl + Shift + M
+```
+
+### Verification Checklist
+
+- PC Navbar 메뉴 표시
+- 모바일 메뉴 버튼 표시
+- 모바일 메뉴 열기 및 닫기
+- 메뉴 선택 후 페이지 이동
+- 메뉴 선택 후 자동 닫힘
+- 활성 메뉴 스타일 변경
+- 공통 Footer 표시
+- 가로 스크롤 및 UI 깨짐 확인
+
+PC 및 모바일에 대응하는 반응형 구조를 구현했으며 세부 화면 크기별 테스트 결과는 별도로 기록할 예정이다.
+
+## 37. Frontend Quality Check
+
+### ESLint
+
+```powershell
+npm.cmd run lint
+```
+
+### Next.js Type Generation
+
+```powershell
+npx.cmd --no-install next typegen
+```
+
+### TypeScript Check
+
+```powershell
+npx.cmd --no-install tsc --noEmit
+```
+
+### Production Build
+
+```powershell
+npm.cmd run build
+```
+
+각 검사를 통해 코드 규칙, TypeScript 타입 오류 및 배포용 빌드 오류를 확인한다.
+
+실제 검사 성공 여부는 최종 실행 결과를 기준으로 기록한다.
+
+## 38. Production Environment Test
+
+```powershell
+npm.cmd run start -- --hostname 127.0.0.1
+```
+
+Production Build가 완료된 상태에서 실행한다.
+
+### Development vs Production
+
+| Feature | npm run dev | npm run start |
+|---|---|---|
+| Purpose | 개발 | 운영용 실행 |
+| Pre-build Required | No | Yes |
+| Hot Reload | Yes | No |
+| Optimized Build | No | Yes |
+| Development Debugging | Yes | Limited |
+
+개발 모드뿐만 아니라 실제 배포용 빌드 결과물에서도 라우팅 및 UI가 정상적으로 동작하는지 확인한다.
+
+## 39. Frontend CI Architecture
+
+Day35에서 설계한 프론트엔드 전용 GitHub Actions 워크플로를 활용할 예정이다.
+
+```text
+GitHub Push
+    |
+    +-- Backend CI/CD
+    |     |
+    |     +-- pytest
+    |     +-- Docker Build
+    |     +-- Trivy Scan
+    |     +-- GHCR Publish
+    |     +-- EC2 Auto Deploy
+    |
+    +-- Frontend CI
+          |
+          +-- Checkout
+          +-- Setup Node.js
+          +-- npm ci
+          +-- ESLint
+          +-- Next.js Type Generation
+          +-- TypeScript Check
+          +-- Production Build
+```
+
+프론트엔드 및 백엔드 빌드 환경을 독립적으로 관리한다.
+
+Day35에서 발생한 CI 파일 누락 문제의 해결 여부를 확인한 후 GitHub에 업로드한다.
+
+## 40. Git Version Control
+
+Day36부터 구현 코드와 학습 문서를 함께 관리하는 방식을 적용한다.
+
+```text
+Feature Implementation
+        |
+Local Verification
+        |
+README Documentation
+        |
+Git Commit & Push
+        |
+GitHub Actions Verification
+        |
+Review & Quiz
+```
+
+### Planned Commit
+
+```powershell
+git commit -m "Day36: Implement shared layout navigation and page routing"
+```
+
+구현 코드, 관련 설정 및 README를 함께 커밋하여 개발 내용과 문서 이력을 일관되게 관리한다.
+
+단, 이전 Day35 변경 사항이 아직 커밋되지 않았다면 해당 변경 사항도 포함되는지 확인하고 커밋 메시지에 반영한다.
+
+## 41. Final Verification
+
+| Test | Result |
+|---|---|
+| Common Navbar | IMPLEMENTED |
+| Common Footer | IMPLEMENTED |
+| Root Layout | IMPLEMENTED |
+| Next.js Link | IMPLEMENTED |
+| usePathname Active Menu | IMPLEMENTED |
+| Mobile Navigation | IMPLEMENTED |
+| Responsive Layout | IMPLEMENTED |
+| React Props | IMPLEMENTED |
+| PagePlaceholder Reusability | IMPLEMENTED |
+| Page Metadata | IMPLEMENTED |
+| Suspense Boundary | IMPLEMENTED |
+| Global CSS | IMPLEMENTED |
+| Home Page | PASSED |
+| Login Page UI | PASSED |
+| Register Page UI | PASSED |
+| Trips Page UI | PASSED |
+| Favorites Page UI | PASSED |
+| Custom 404 UI | PASSED |
+| HTTP Status Codes | Pending Verification |
+| ESLint | Pending Verification |
+| TypeScript Check | Pending Verification |
+| Production Build | Pending Verification |
+| Production Runtime | Pending Verification |
+| GitHub Push | Pending Verification |
+| GitHub Actions | Pending Verification |
+
+화면 검증 결과는 개발 환경에서 확인한 내용을 반영했다.
+
+아직 실행 결과가 확인되지 않은 검증 항목은 완료로 기록하지 않았다.
+
+## 42. Limitations & Future Improvements
+
+- 실제 로그인 Form 구현
+- 회원가입 Form 구현
+- FastAPI 인증 API 연동
+- JWT 기반 로그인 상태 관리
+- 인증 상태에 따른 Navbar 메뉴 변경
+- 비로그인 사용자 접근 제어
+- 여행 목록 및 상세 페이지 구현
+- 여행 CRUD UI 구현
+- 즐겨찾기 API 연동
+- 모바일 메뉴 상태 초기화 개선
+- 키보드 탐색 및 스크린 리더 테스트
+- 다크 모드 지원
+- 프론트엔드 자동화 테스트
+- Error Boundary 및 Loading UI 구현
+- 프론트엔드 Production Deployment
+
+현재 로그인, 회원가입, 여행 및 즐겨찾기 페이지는 기본 UI 구조이며 실제 서비스 기능을 제공하지 않는다.
+
+프론트엔드 페이지를 숨기는 것만으로 백엔드 API 접근 권한이 보장되지 않으므로 이후 인증 및 인가 검증을 연동해야 한다.
+
+## 43. What I Learned
+
+Day36에서는 기존 단일 페이지 프론트엔드를 여러 페이지로 구성된 웹 애플리케이션 구조로 확장했다.
+
+Next.js Root Layout을 활용하여 Navbar와 Footer를 공통 컴포넌트로 관리하고 페이지 간 UI 일관성을 유지했다.
+
+Next.js Link와 usePathname을 활용하여 클라이언트 사이드 페이지 이동 및 현재 메뉴 활성화 기능을 구현했다.
+
+React useState를 통해 모바일 메뉴의 상태를 관리하고 Tailwind CSS의 반응형 클래스를 적용했다.
+
+TypeScript interface와 React Props를 활용하여 여러 페이지에서 재사용할 수 있는 PagePlaceholder 컴포넌트를 구현했다.
+
+페이지별 Metadata와 사용자 정의 404 화면을 구성하여 웹 애플리케이션의 기본 사용자 경험을 개선했다.
+
+기존 Day35 API Client와 HealthStatus를 재사용하면서 백엔드 코드를 변경하지 않고 프론트엔드 구조를 확장할 수 있었다.
