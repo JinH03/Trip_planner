@@ -1,3 +1,4 @@
+
 import type {
   HealthResponse,
   ReadinessResponse,
@@ -18,6 +19,26 @@ export class ApiError extends Error {
   }
 }
 
+async function getErrorMessage(
+  response: Response,
+): Promise<string> {
+  try {
+    const data = await response.json();
+
+    if (typeof data?.detail === "string") {
+      return data.detail;
+    }
+
+    if (Array.isArray(data?.detail)) {
+      return "입력값을 다시 확인해 주세요.";
+    }
+  } catch {
+    // JSON 형식이 아닌 오류 응답 처리
+  }
+
+  return `API request failed: ${response.status}`;
+}
+
 export async function apiFetch<T>(
   path: string,
   options: RequestInit = {},
@@ -35,15 +56,15 @@ export async function apiFetch<T>(
       headers,
       cache: "no-store",
       signal:
-        options.signal ?? AbortSignal.timeout(10000),
+        options.signal ??
+        AbortSignal.timeout(10000),
     },
   );
 
   if (!response.ok) {
-    throw new ApiError(
-      response.status,
-      `API request failed: ${response.status}`,
-    );
+    const message = await getErrorMessage(response);
+
+    throw new ApiError(response.status, message);
   }
 
   return (await response.json()) as T;

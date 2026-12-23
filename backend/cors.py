@@ -1,3 +1,4 @@
+
 import os
 
 from fastapi import FastAPI
@@ -17,9 +18,7 @@ def get_allowed_origins() -> list[str]:
     ]
 
     if "*" in origins:
-        raise ValueError(
-            "Wildcard CORS origins are not allowed"
-        )
+        raise ValueError("Wildcard CORS origins are not allowed")
 
     return list(dict.fromkeys(origins))
 
@@ -42,8 +41,6 @@ def configure_cors(app: FastAPI) -> None:
             "Content-Type",
             "X-Request-ID",
         ],
-        expose_headers=[
-            "X-Request-ID",
-        ],
+        expose_headers=["X-Request-ID"],
         max_age=600,
     )

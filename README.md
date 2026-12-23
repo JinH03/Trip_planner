@@ -11076,3 +11076,556 @@ TypeScript interface와 React Props를 활용하여 여러 페이지에서 재�
 페이지별 Metadata와 사용자 정의 404 화면을 구성하여 웹 애플리케이션의 기본 사용자 경험을 개선했다.
 
 기존 Day35 API Client와 HealthStatus를 재사용하면서 백엔드 코드를 변경하지 않고 프론트엔드 구조를 확장할 수 있었다.
+
+# Day 37 — Login & Register API Integration
+
+## 1. 학습 목표
+
+- React Form 및 Controlled Component 이해
+- TypeScript 인증 요청·응답 타입 정의
+- FastAPI 회원가입 및 로그인 API 연동
+- 이메일 인증 기능 연동
+- 공통 API Client 개선
+- 입력값 검증 및 HTTP 오류 처리
+- Loading 상태 관리 및 중복 제출 방지
+- Docker 포트 충돌 및 CORS 오류 해결
+- JWT 발급 확인
+
+## 2. 개발 환경
+
+| 구분 | 기술 및 환경 |
+|---|---|
+| OS | Windows |
+| Terminal | PowerShell |
+| Frontend | Next.js, React, TypeScript, Tailwind CSS |
+| Backend | FastAPI, Uvicorn |
+| Database | PostgreSQL 18 |
+| Cache | Redis 7 |
+| Container | Docker Desktop, Docker Compose |
+| Authentication | JWT, SMTP 이메일 인증 |
+
+## 3. 인증 API 명세
+
+FastAPI의 OpenAPI 명세를 분석하여 기존 백엔드의 API Contract에 맞춰 프론트엔드를 구현하였다.
+
+| Method | Endpoint | 기능 |
+|---|---|---|
+| POST | `/users` | 회원가입 |
+| POST | `/auth/verify-email` | 이메일 인증 |
+| POST | `/auth/login` | 로그인 및 JWT 발급 |
+
+모든 인증 요청은 `application/json` 형식을 사용한다.
+
+### 인증 흐름
+
+```text
+회원가입
+    ↓
+POST /users
+    ↓
+이메일 인증
+    ↓
+POST /auth/verify-email
+    ↓
+로그인 페이지 이동
+    ↓
+POST /auth/login
+    ↓
+JWT 발급
+```
+
+## 4. 프로젝트 구조
+
+```text
+frontend/
+└── src/
+    ├── app/
+    │   ├── login/
+    │   │   └── page.tsx
+    │   └── register/
+    │       └── page.tsx
+    ├── components/
+    │   ├── LoginForm.tsx
+    │   └── RegisterForm.tsx
+    ├── lib/
+    │   ├── api.ts
+    │   └── auth.ts
+    └── types/
+        └── auth.ts
+```
+
+페이지, UI 컴포넌트, API 호출 로직, 타입 정의를 분리하여 유지보수성과 재사용성을 높였다.
+
+## 5. 주요 구현 내용
+
+### 5-1. TypeScript 인증 타입 정의
+
+인증 API의 요청 및 응답 구조를 interface로 정의하였다.
+
+```typescript
+export interface LoginRequest {
+  email: string;
+  password: string;
+}
+
+export interface TokenResponse {
+  access_token: string;
+  token_type: string;
+}
+```
+
+추가 정의 타입:
+
+- RegisterRequest
+- UserResponse
+- VerifyEmailRequest
+
+TypeScript의 interface를 활용하여 컴파일 단계에서 타입 오류를 방지하였다.
+
+단, TypeScript 타입은 런타임 데이터 검증을 보장하지 않는다.
+
+### 5-2. 공통 API Client 개선
+
+기존 `api.ts`에 인증 API에서 발생하는 오류를 처리할 수 있도록 기능을 추가하였다.
+
+- Generic 기반 응답 타입 관리
+- API Base URL 환경변수 관리
+- HTTP 상태 코드 확인
+- FastAPI detail 메시지 추출
+- Pydantic Validation Error 처리
+- ApiError 클래스 구현
+- 10초 요청 Timeout
+- 기존 Health Check API 유지
+
+```typescript
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+```
+
+공통 오류 처리 로직을 분리하여 향후 여행 CRUD 및 즐겨찾기 API에서도 재사용할 수 있도록 구성하였다.
+
+### 5-3. 인증 API 함수 구현
+
+`lib/auth.ts`에서 인증 관련 API 호출을 관리하였다.
+
+```typescript
+export function login(
+  data: LoginRequest,
+): Promise<TokenResponse> {
+  return apiFetch<TokenResponse>("/auth/login", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(data),
+  });
+}
+```
+
+| 함수 | 역할 |
+|---|---|
+| register() | 회원가입 요청 |
+| verifyEmail() | 이메일 인증 요청 |
+| login() | 로그인 및 JWT 발급 요청 |
+| apiFetch() | 공통 HTTP 통신 |
+
+### 5-4. 로그인 화면 구현
+
+`LoginForm.tsx`를 Client Component로 구현하였다.
+
+- 이메일 및 비밀번호 입력
+- Controlled Component 적용
+- 비밀번호 보기 및 숨기기
+- 필수 입력값 검증
+- 로그인 API 호출
+- Loading 상태 관리
+- 중복 제출 방지
+- HTTP 401 및 429 오류 처리
+- 로그인 성공 메시지 출력
+- JWT 응답 확인
+
+### 5-5. 회원가입 화면 구현
+
+`RegisterForm.tsx`에서 회원가입과 이메일 인증을 단계별로 처리하도록 구현하였다.
+
+- 이메일 및 비밀번호 입력
+- 비밀번호 최소 8자 검증
+- 비밀번호 확인 및 일치 여부 검사
+- 중복 이메일 오류 처리
+- 회원가입 API 연동
+- 이메일 인증 코드 입력
+- 이메일 인증 API 연동
+- 인증 성공 후 로그인 페이지 이동
+
+```typescript
+const [step, setStep] = useState<
+  "register" | "verify"
+>("register");
+```
+
+Union Type을 활용하여 회원가입 화면과 이메일 인증 화면의 상태를 관리하였다.
+
+### 5-6. Server Component와 Client Component 분리
+
+```text
+layout.tsx
+    ↓
+login/page.tsx
+    ↓
+LoginForm.tsx
+    ↓
+FastAPI Authentication API
+```
+
+페이지와 Metadata는 Server Component로 유지하고, 사용자 입력 및 이벤트 처리가 필요한 Form만 Client Component로 분리하였다.
+
+## 6. 핵심 학습 개념
+
+### Controlled Component
+
+React State와 입력창의 값을 연결하여 사용자 입력을 관리하는 방식이다.
+
+```typescript
+const [email, setEmail] = useState("");
+```
+
+```tsx
+<input
+  value={email}
+  onChange={(event) =>
+    setEmail(event.target.value)
+  }
+/>
+```
+
+### preventDefault()
+
+HTML Form의 기본 제출 동작을 방지하여 페이지 새로고침 없이 JavaScript로 API 요청을 처리한다.
+
+```typescript
+event.preventDefault();
+```
+
+### 비동기 요청 상태 관리
+
+```typescript
+try {
+  setLoading(true);
+  await login(data);
+} catch (err) {
+  // Error Handling
+} finally {
+  setLoading(false);
+}
+```
+
+finally를 사용하여 요청 성공 여부와 관계없이 Loading 상태를 초기화한다.
+
+### router.push() vs router.replace()
+
+| 구분 | push() | replace() |
+|---|---|---|
+| 페이지 이동 | O | O |
+| 방문 기록 추가 | O | X |
+| 현재 방문 기록 교체 | X | O |
+
+이메일 인증 완료 후 기존 인증 화면으로 바로 돌아오는 것을 줄이기 위해 `router.replace()`를 사용하였다.
+
+## 7. Troubleshooting
+
+### 7-1. Import / Export 오류
+
+**문제**
+
+```text
+Export register doesn't exist in target module
+```
+
+**원인**
+
+RegisterForm에서 register 함수를 import하였으나 `lib/auth.ts`에 해당 함수의 export가 누락되어 있었다.
+
+**해결**
+
+register 함수를 추가하고 named export를 적용하였다.
+
+**배운 점**
+
+모듈의 import/export 오류와 실제 HTTP 통신 오류를 구분해야 한다.
+
+### 7-2. CORS Preflight 오류
+
+**문제**
+
+```text
+HTTP/1.1 405 Method Not Allowed
+```
+
+브라우저에서 회원가입 API 호출 시 CORS 오류가 발생하였다.
+
+**원인 분석**
+
+- OPTIONS Preflight 요청 실패
+- 실행 중인 Docker API와 로컬 소스 코드의 차이 가능성
+- CORSMiddleware 적용 여부 확인 필요
+
+**해결 과정**
+
+- CORS 허용 Origin 설정 확인
+- CORSMiddleware 등록 여부 점검
+- Docker API 컨테이너의 포트 점유 확인
+- 로컬 Uvicorn 실행 환경으로 전환
+- 실제 회원가입 API 응답 수신 확인
+
+**배운 점**
+
+CORS 오류는 단순한 프론트엔드 문제가 아니며, 실제 실행 중인 백엔드와 Middleware 설정까지 확인해야 한다.
+
+### 7-3. Docker 포트 충돌
+
+**문제**
+
+```text
+[WinError 10013]
+```
+
+로컬 Uvicorn 실행 시 8000번 포트 바인딩에 실패하였다.
+
+**원인**
+
+기존 Docker API 컨테이너가 8000번 포트를 사용하고 있었다.
+
+**확인 명령어**
+
+```powershell
+netstat -ano | findstr :8000
+
+docker compose ps
+```
+
+**해결**
+
+```powershell
+docker compose stop api
+```
+
+PostgreSQL과 Redis는 Docker에서 유지하고 FastAPI는 로컬 Uvicorn으로 실행하는 개발 환경으로 전환하였다.
+
+### 7-4. Redis 포트 매핑
+
+**문제**
+
+Docker 내부 Redis의 포트가 호스트에 공개되어 있지 않아 로컬 FastAPI에서 접근할 수 없는 구조였다.
+
+**해결 방법**
+
+로컬 개발용 Redis 서비스에 포트 매핑을 설정하였다.
+
+```yaml
+ports:
+  - "127.0.0.1:6379:6379"
+```
+
+```env
+REDIS_URL=redis://127.0.0.1:6379/0
+```
+
+보안을 위해 Redis 포트는 localhost에만 바인딩하도록 구성하였다.
+
+### 7-5. Docker Compose YAML 오류
+
+**문제**
+
+```text
+additional properties 'ports' not allowed
+```
+
+**원인 분석**
+
+ports 속성이 Redis 서비스 내부가 아닌 잘못된 YAML 계층에 위치한 것으로 추정하였다.
+
+**해결 방법**
+
+```yaml
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+```
+
+Compose 설정 검증 명령어:
+
+```powershell
+docker compose config --quiet
+```
+
+**배운 점**
+
+YAML은 들여쓰기에 따라 계층 구조가 결정되므로 속성의 위치가 중요하다.
+
+### 7-6. 중복 이메일 및 비밀번호 분실
+
+**문제**
+
+```text
+Email already registered
+```
+
+기존 이메일로 회원가입을 시도하여 중복 이메일 오류가 발생하였다.
+
+기존 계정의 비밀번호도 기억하지 못하는 상황이었다.
+
+**해결 방향**
+
+Gmail의 Plus Addressing을 활용하여 별도의 테스트 계정을 생성하는 방법을 사용하였다.
+
+기존 사용자 데이터나 DB를 삭제하지 않고 인증 기능을 테스트할 수 있도록 하였다.
+
+**배운 점**
+
+해싱된 비밀번호는 원문으로 복구할 수 없으며, 실제 서비스에서는 안전한 비밀번호 재설정 기능이 필요하다.
+
+## 8. 로컬 개발 환경 구성
+
+```text
+Next.js
+localhost:3000
+        |
+        | HTTP / JSON / CORS
+        v
+FastAPI (Local Uvicorn)
+127.0.0.1:8000
+        |
+        v
+Docker Desktop
+├── PostgreSQL : 5433 → 5432
+└── Redis      : 6379 → 6379
+```
+
+로컬 개발 시 FastAPI의 Hot Reload를 활용하여 백엔드 코드 수정마다 Docker 이미지를 다시 빌드해야 하는 불편함을 줄였다.
+
+## 9. 실행 명령어
+
+### Docker
+
+```powershell
+cd D:\coding\trip_planner
+
+docker compose up -d db redis
+
+docker compose ps
+```
+
+### Backend
+
+```powershell
+cd D:\coding\trip_planner
+
+.\venv\Scripts\Activate.ps1
+
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+### Frontend
+
+```powershell
+cd D:\coding\trip_planner\frontend
+
+npm.cmd run dev -- --hostname 127.0.0.1
+```
+
+## 10. 테스트 및 검증
+
+| 테스트 항목 | 결과 |
+|---|---|
+| 로그인 화면 구현 | 완료 |
+| 회원가입 화면 구현 | 완료 |
+| 이메일 인증 UI 구현 | 완료 |
+| Import / Export 오류 해결 | 완료 |
+| Docker 포트 충돌 원인 확인 | 완료 |
+| CORS 통신 오류 해결 | 완료 |
+| 회원가입 API 응답 확인 | 성공 |
+| 중복 이메일 오류 처리 | 성공 |
+| 로그인 API 연동 | 성공 |
+| JWT 발급 확인 | 성공 |
+| 이메일 수신 및 인증 개별 검증 | 추가 확인 |
+| ESLint | 결과 확인 필요 |
+| TypeScript | 결과 확인 필요 |
+| Production Build | 결과 확인 필요 |
+| GitHub Actions | 결과 확인 필요 |
+
+### 코드 품질 검증 명령어
+
+```powershell
+npm.cmd run lint
+
+npx.cmd --no-install next typegen
+
+npx.cmd --no-install tsc --noEmit
+
+npm.cmd run build
+```
+
+## 11. 보안 고려 사항
+
+- JWT를 콘솔에 출력하지 않도록 구현
+- 비밀번호 및 인증 코드 노출 방지
+- CORS Wildcard 사용 지양
+- Redis 포트 localhost 바인딩
+- SMTP 및 DB 인증 정보 환경변수 관리
+- 프론트엔드 입력값 검증과 백엔드 검증의 역할 구분
+- 기존 사용자 데이터 및 DB 볼륨 유지
+
+## 12. 오늘 배운 점
+
+오늘은 Next.js와 FastAPI를 연결하여 실제 인증 기능을 구현하였다.
+
+단순한 UI 구현을 넘어 OpenAPI 명세 분석, TypeScript 타입 정의, 공통 API Client, 비동기 상태 관리 및 HTTP 오류 처리까지 경험하였다.
+
+특히 Docker 포트 충돌과 CORS 오류를 해결하면서 코드 자체뿐만 아니라 실행 환경, 네트워크, 컨테이너 상태까지 확인해야 한다는 점을 배웠다.
+
+또한 기존 백엔드 기능을 재사용하고 API Contract를 준수하는 것이 풀스택 개발에서 중요하다는 것을 이해하였다.
+
+## 13. 향후 개선 사항
+
+- JWT 저장 방식 및 보안 정책 결정
+- 로그인 상태 유지
+- Authorization Header 자동 적용
+- 인증 사용자 정보 조회
+- 로그아웃 기능
+- Protected Route 구현
+- 이메일 인증 재발송 및 인증 재개
+- 비밀번호 재설정 기능
+- API 응답 런타임 검증
+- 204 No Content 응답 처리
+- 로컬 및 운영 Compose 설정 분리 검토
+
+## 14. Next Step
+
+### Day 38 — JWT Authentication & Auth State Management
+
+- JWT 인증 상태 관리
+- 로그인 상태 유지
+- Bearer Token 활용
+- 인증 사용자 정보 조회
+- Navbar 인증 상태 연동
+- 로그아웃
+- Protected Route
+
+---
+
+**Project:** TripCS (trip_planner)
+
+**Day:** 37 / 60
+
+**Roadmap Progress:** 61.7% (Day37 완료 기준)
+
+**Topic:** Frontend Authentication API Integration
