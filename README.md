@@ -11629,3 +11629,303 @@ npm.cmd run build
 **Roadmap Progress:** 61.7% (Day37 완료 기준)
 
 **Topic:** Frontend Authentication API Integration
+
+## Day 38 — JWT Authentication & Protected Routes
+
+### 1. 학습 목표
+
+- JWT 기반 프론트엔드 인증 시스템 구현
+- 로그인 상태의 전역 관리 및 유지
+- 인증 API 요청 시 Bearer Token 자동 전달
+- 사용자 인증 상태에 따른 Navbar 동적 렌더링
+- Protected Route를 통한 페이지 접근 제한
+- JWT 만료 및 공통 401 오류 처리
+- 비동기 인증 요청의 Race Condition 방지
+
+### 2. 주요 구현 기능
+
+| 기능 | 구현 내용 |
+|---|---|
+| Token Management | localStorage 기반 JWT 저장, 조회 및 삭제 |
+| API Client | 인증 요청에 Authorization Header 자동 추가 |
+| Current User API | GET /users/me 연동 |
+| AuthProvider | React Context 기반 전역 인증 상태 관리 |
+| Persistent Authentication | 새로고침 이후 로그인 상태 복원 |
+| Dynamic Navbar | 인증 여부에 따른 메뉴 및 사용자 정보 표시 |
+| Logout | JWT 삭제 및 인증 상태 초기화 |
+| Protected Route | 비로그인 사용자의 보호 페이지 접근 제한 |
+| Nested Layout | 하위 라우트에 공통 인증 정책 적용 |
+| Global 401 Handling | 인증 API의 401 응답에 대한 공통 처리 |
+| Auth Event | API Client와 AuthProvider 간 이벤트 기반 통신 |
+| Race Condition | 요청 토큰 비교 및 인증 버전 관리를 통한 이전 응답 무효화 |
+
+### 3. 인증 시스템 아키텍처
+
+```text
+Next.js Frontend
+│
+├── LoginForm
+│   └── AuthProvider.signIn()
+│       ├── POST /auth/login
+│       ├── Save JWT to localStorage
+│       └── GET /users/me
+│
+├── AuthProvider
+│   ├── user
+│   ├── isLoading
+│   ├── isAuthenticated
+│   ├── authError
+│   ├── signIn()
+│   └── logout()
+│
+├── Navbar
+│   └── Dynamic Authentication UI
+│
+├── ProtectedRoute
+│   ├── /trips
+│   └── /favorites
+│
+└── API Client
+    ├── Authorization: Bearer JWT
+    ├── HTTP Error Handling
+    └── Auth Expired Event
+            │
+            ▼
+FastAPI Backend
+├── JWT Authentication
+├── Current User Dependency
+├── PostgreSQL
+└── Redis
+```
+
+### 4. 주요 파일 구조
+
+```text
+frontend/src/
+├── app/
+│   ├── layout.tsx
+│   ├── trips/
+│   │   ├── layout.tsx
+│   │   └── page.tsx
+│   └── favorites/
+│       ├── layout.tsx
+│       └── page.tsx
+├── components/
+│   ├── LoginForm.tsx
+│   ├── Navbar.tsx
+│   └── ProtectedRoute.tsx
+├── contexts/
+│   └── AuthContext.tsx
+└── lib/
+    ├── api.ts
+    ├── auth.ts
+    ├── token.ts
+    └── auth-events.ts
+```
+
+### 5. JWT Token Management
+
+JWT 저장 및 조회 로직을 별도의 모듈로 분리하였다.
+
+```typescript
+getAccessToken();
+setAccessToken(token);
+removeAccessToken();
+```
+
+- 인증 토큰 관리 책임 분리
+- 중복 코드 제거
+- 브라우저 환경 확인을 통한 서버 렌더링 오류 방지
+- 향후 토큰 저장 방식 변경에 대한 유지보수성 확보
+
+### 6. Authorization Header
+
+공통 API Client에 requiresAuth 옵션을 추가하였다.
+
+```typescript
+headers.set(
+  "Authorization",
+  `Bearer ${requestToken}`,
+);
+```
+
+인증이 필요한 요청에만 JWT를 포함하도록 구현하여 각 컴포넌트에서 인증 헤더를 반복적으로 작성할 필요가 없도록 개선하였다.
+
+### 7. Current User API
+
+FastAPI의 기존 사용자 정보 조회 API를 연동하였다.
+
+```http
+GET /users/me
+Authorization: Bearer <access_token>
+```
+
+백엔드에서 JWT의 서명과 만료 여부를 검증하고 현재 사용자 정보를 반환한다.
+
+프론트엔드는 서버의 사용자 조회 결과를 기반으로 인증 상태를 관리한다.
+
+### 8. React Context 기반 인증 상태 관리
+
+AuthProvider와 useAuth Custom Hook을 구현하였다.
+
+```typescript
+const {
+  user,
+  isLoading,
+  isAuthenticated,
+  authError,
+  signIn,
+  logout,
+} = useAuth();
+```
+
+이를 통해 Navbar, LoginForm, ProtectedRoute 등 여러 컴포넌트에서 동일한 인증 상태를 공유할 수 있도록 구성하였다.
+
+### 9. Persistent Authentication
+
+페이지 새로고침 시 React의 메모리 상태가 초기화되는 문제를 해결하였다.
+
+```text
+Page Reload
+    ↓
+AuthProvider Initialization
+    ↓
+Read JWT from localStorage
+    ↓
+GET /users/me
+    ↓
+Validate JWT
+    ↓
+Restore User State
+```
+
+토큰의 존재 여부만으로 로그인 상태를 결정하지 않고 백엔드의 검증 결과를 기반으로 사용자 인증 상태를 복원하였다.
+
+### 10. Dynamic Navbar
+
+사용자의 인증 상태에 따라 Navbar 메뉴를 동적으로 변경하였다.
+
+| 비로그인 사용자 | 로그인 사용자 |
+|---|---|
+| 홈 | 홈 |
+| 로그인 | 내 여행 |
+| 회원가입 | 즐겨찾기 |
+| - | 사용자 이메일 |
+| - | 로그아웃 |
+
+인증 상태 확인 중에는 로딩 UI를 표시하여 잘못된 메뉴가 일시적으로 노출되는 현상을 방지하였다.
+
+### 11. Protected Route & Nested Layout
+
+ProtectedRoute 컴포넌트를 구현하여 인증된 사용자에게만 보호된 페이지를 렌더링하도록 구성하였다.
+
+적용 경로:
+
+- /trips
+- /favorites
+
+Next.js App Router의 Nested Layout을 활용하여 기존 페이지를 직접 수정하지 않고 하위 라우트에도 동일한 인증 정책을 적용할 수 있도록 설계하였다.
+
+인증 확인 중에는 로딩 UI를 표시하고, 비로그인 사용자는 router.replace()를 통해 로그인 페이지로 이동시킨다.
+
+### 12. Global 401 Error Handling
+
+인증이 필요한 API에서 401 Unauthorized 응답이 발생하면 공통 인증 만료 이벤트를 발생시키도록 구현하였다.
+
+```text
+Protected API Request
+    ↓
+401 Unauthorized
+    ↓
+Auth Expired Event
+    ↓
+Remove JWT
+    ↓
+Reset User State
+    ↓
+Redirect to Login Page
+```
+
+일반 로그인 실패와 인증 토큰 오류를 구분하기 위해 requiresAuth 옵션을 활용하였다.
+
+403, 422, 429, 500 응답 및 네트워크 연결 실패는 자동 로그아웃 대상으로 처리하지 않는다.
+
+### 13. Event-Driven Authentication
+
+API Client와 React Context 사이의 직접적인 의존성을 줄이기 위해 브라우저 이벤트 기반 통신을 적용하였다.
+
+```typescript
+window.dispatchEvent(
+  new Event("tripcs:auth-expired"),
+);
+```
+
+AuthProvider에서 해당 이벤트를 구독하고 Effect Cleanup을 통해 이벤트 리스너를 제거하도록 구현하였다.
+
+### 14. Race Condition Handling
+
+비동기 인증 요청이 완료되기 전에 로그아웃 또는 새로운 로그인 요청이 발생할 수 있는 상황을 고려하였다.
+
+다음 두 가지 보호 로직을 적용하였다.
+
+1. API 요청 당시 JWT와 현재 JWT 비교
+2. useRef를 활용한 인증 요청 버전 관리
+
+이전 요청의 응답이 새로운 인증 상태를 덮어쓰거나 로그아웃된 사용자의 상태를 복원하는 문제를 줄이도록 설계하였다.
+
+### 15. Troubleshooting
+
+#### PostgreSQL Port Binding Error
+
+문제:
+
+```text
+ports are not available:
+127.0.0.1:5432
+```
+
+Windows 호스트에서 PostgreSQL의 5432 포트 바인딩이 실패하였다.
+
+해결:
+
+```yaml
+ports:
+  - "127.0.0.1:5433:5432"
+```
+
+컨테이너 내부 포트는 유지하고 호스트 포트를 5433으로 변경하였다.
+
+5432 포트의 바인딩 실패 원인이 다른 프로세스의 점유인지 Windows 포트 예약 정책인지는 확정하지 않았다.
+
+#### Redis Connection Configuration
+
+로컬 FastAPI에서 Docker Redis에 접근할 수 있도록 호스트 포트를 공개하였다.
+
+```yaml
+ports:
+  - "127.0.0.1:6379:6379"
+```
+
+#### API Client Export Error
+
+API Client 수정 과정에서 기존 Health Check 함수가 누락되어 TypeScript import 오류가 발생하였다.
+
+기존 getHealth()와 getReadiness() 함수를 복원하여 기존 기능과의 호환성을 유지하였다.
+
+### 16. Security Considerations
+
+- 프론트엔드 ProtectedRoute는 백엔드 권한 검사를 대체하지 않는다.
+- JWT의 서명 및 만료 여부는 백엔드에서 검증한다.
+- localStorage에 저장된 JWT는 XSS 공격에 노출될 수 있다.
+- 로그아웃은 클라이언트의 인증 정보를 삭제하며 서버에서 JWT를 즉시 폐기하는 기능은 아니다.
+- 현재 JWT 만료 처리는 인증 API의 401 응답을 기반으로 동작한다.
+- 네트워크 오류와 인증 실패를 구분하여 불필요한 로그아웃을 방지한다.
+
+향후 HttpOnly Cookie, Refresh Token Rotation, Token Revocation 및 탭 간 인증 상태 동기화를 고려할 수 있다.
+
+
+### 17. 학습 성과
+
+단순한 로그인 API 연동에서 확장하여 토큰 관리, 전역 인증 상태, 사용자 정보 복원, 페이지 접근 제한 및 공통 인증 오류 처리를 포함하는 프론트엔드 인증 시스템을 구현하였다.
+
+인증 기능의 책임을 모듈별로 분리하고 비동기 요청의 경쟁 상태와 서버·클라이언트 간 실행 환경 차이를 고려하면서 유지보수성과 안정성을 개선하였다.
