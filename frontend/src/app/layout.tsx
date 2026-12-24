@@ -1,8 +1,13 @@
+
 import type { Metadata } from "next";
 import { Suspense } from "react";
 
 import Navbar from "@/components/Navbar";
 import Footer from "@/components/Footer";
+
+import {
+  AuthProvider,
+} from "@/contexts/AuthContext";
 
 import "./globals.css";
 
@@ -23,21 +28,23 @@ export default function RootLayout({
   return (
     <html lang="ko">
       <body className="flex min-h-screen flex-col bg-slate-50 text-slate-900 antialiased">
-        <Suspense
-          fallback={
-            <header className="bg-slate-900 px-6 py-4 text-2xl font-bold text-white">
-              TripCS
-            </header>
-          }
-        >
-          <Navbar />
-        </Suspense>
+        <AuthProvider>
+          <Suspense
+            fallback={
+              <header className="bg-slate-900 px-6 py-4 text-2xl font-bold text-white">
+                TripCS
+              </header>
+            }
+          >
+            <Navbar />
+          </Suspense>
 
-        <main className="flex-1">
-          {children}
-        </main>
+          <main className="flex-1">
+            {children}
+          </main>
 
-        <Footer />
+          <Footer />
+        </AuthProvider>
       </body>
     </html>
   );

@@ -2,30 +2,34 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useState } from "react";
 import type { FormEvent } from "react";
 
-import { login } from "@/lib/auth";
+import { useAuth } from "@/contexts/AuthContext";
 import { ApiError } from "@/lib/api";
 
 export default function LoginForm() {
+  const router = useRouter();
+
+  const { signIn, isLoading } = useAuth();
+
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
+  const [showPassword, setShowPassword] =
+    useState(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [success, setSuccess] = useState("");
 
   async function handleSubmit(
     event: FormEvent<HTMLFormElement>,
   ) {
     event.preventDefault();
 
-    if (loading) return;
+    if (loading || isLoading) return;
 
     setError("");
-    setSuccess("");
 
     if (!email.trim() || !password) {
       setError("이메일과 비밀번호를 입력해 주세요.");
@@ -35,29 +39,24 @@ export default function LoginForm() {
     setLoading(true);
 
     try {
-      const response = await login({
+      await signIn({
         email: email.trim(),
         password,
       });
 
-      if (
-        typeof response.access_token !== "string" ||
-        !response.access_token
-      ) {
-        throw new Error("유효하지 않은 인증 응답입니다.");
-      }
-
-      setSuccess(
-        "로그인 API 연동 성공! 인증 토큰이 발급되었습니다.",
-      );
-
       setPassword("");
       setShowPassword(false);
+
+      router.replace("/trips");
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 401) {
           setError(
-            "이메일 또는 비밀번호를 확인해 주세요.",
+            "이메일, 비밀번호 또는 인증 정보를 확인해 주세요.",
+          );
+        } else if (err.status === 403) {
+          setError(
+            "이메일 인증을 먼저 완료해 주세요.",
           );
         } else if (err.status === 429) {
           setError(
@@ -115,7 +114,7 @@ export default function LoginForm() {
               }
               placeholder="example@email.com"
               required
-              disabled={loading}
+              disabled={loading || isLoading}
               className="w-full rounded-lg border border-slate-300 px-4 py-3 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
             />
           </div>
@@ -139,7 +138,7 @@ export default function LoginForm() {
                 }
                 placeholder="비밀번호를 입력하세요"
                 required
-                disabled={loading}
+                disabled={loading || isLoading}
                 className="w-full rounded-lg border border-slate-300 py-3 pl-4 pr-20 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
               />
 
@@ -166,21 +165,16 @@ export default function LoginForm() {
             </div>
           )}
 
-          {success && (
-            <div
-              role="status"
-              className="rounded-lg bg-green-50 p-3 text-sm text-green-700"
-            >
-              {success}
-            </div>
-          )}
-
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || isLoading}
             className="w-full rounded-lg bg-blue-600 px-4 py-3 font-semibold text-white transition hover:bg-blue-700 disabled:opacity-50"
           >
-            {loading ? "로그인 중..." : "로그인"}
+            {isLoading
+              ? "인증 확인 중..."
+              : loading
+                ? "로그인 중..."
+                : "로그인"}
           </button>
         </form>
 

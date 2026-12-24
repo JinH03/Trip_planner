@@ -44,3 +44,13 @@ export function verifyEmail(
     body: JSON.stringify(data),
   });
 }
+
+export function getMe(): Promise<UserResponse> {
+  return apiFetch<UserResponse>(
+    "/users/me",
+    {
+      method: "GET",
+    },
+    true,
+  );
+}

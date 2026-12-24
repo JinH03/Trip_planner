@@ -4,6 +4,14 @@ import type {
   ReadinessResponse,
 } from "@/types/health";
 
+import {
+  getAccessToken,
+} from "@/lib/token";
+
+import {
+  notifyAuthExpired,
+} from "@/lib/auth-events";
+
 export const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_BASE_URL ||
   "http://127.0.0.1:8000"
@@ -42,11 +50,32 @@ async function getErrorMessage(
 export async function apiFetch<T>(
   path: string,
   options: RequestInit = {},
+  requiresAuth = false,
 ): Promise<T> {
   const headers = new Headers(options.headers);
 
+  let requestToken: string | null = null;
+
   if (!headers.has("Accept")) {
     headers.set("Accept", "application/json");
+  }
+
+  if (requiresAuth) {
+    requestToken = getAccessToken();
+
+    if (!requestToken) {
+      notifyAuthExpired();
+
+      throw new ApiError(
+        401,
+        "로그인이 필요합니다.",
+      );
+    }
+
+    headers.set(
+      "Authorization",
+      `Bearer ${requestToken}`,
+    );
   }
 
   const response = await fetch(
@@ -62,9 +91,21 @@ export async function apiFetch<T>(
   );
 
   if (!response.ok) {
-    const message = await getErrorMessage(response);
+    if (
+      response.status === 401 &&
+      requiresAuth &&
+      requestToken === getAccessToken()
+    ) {
+      notifyAuthExpired();
+    }
 
-    throw new ApiError(response.status, message);
+    const message =
+      await getErrorMessage(response);
+
+    throw new ApiError(
+      response.status,
+      message,
+    );
   }
 
   return (await response.json()) as T;

@@ -1,20 +1,57 @@
+
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import {
+  usePathname,
+  useRouter,
+} from "next/navigation";
+
 import { useState } from "react";
 
-const navigation = [
+import { useAuth } from "@/contexts/AuthContext";
+
+const publicNavigation = [
   { name: "홈", href: "/" },
-  { name: "내 여행", href: "/trips" },
-  { name: "즐겨찾기", href: "/favorites" },
+];
+
+const guestNavigation = [
   { name: "로그인", href: "/login" },
   { name: "회원가입", href: "/register" },
 ];
 
+const privateNavigation = [
+  { name: "내 여행", href: "/trips" },
+  { name: "즐겨찾기", href: "/favorites" },
+];
+
 export default function Navbar() {
   const pathname = usePathname();
+  const router = useRouter();
+
   const [menuOpen, setMenuOpen] = useState(false);
+
+  const {
+    user,
+    isLoading,
+    isAuthenticated,
+    logout,
+  } = useAuth();
+
+  const navigation = [
+    ...publicNavigation,
+    ...(isLoading
+      ? []
+      : isAuthenticated
+        ? privateNavigation
+        : guestNavigation),
+  ];
+
+  function handleLogout() {
+    logout();
+    setMenuOpen(false);
+    router.replace("/login");
+  }
 
   function isActive(href: string) {
     if (href === "/") {
@@ -68,6 +105,34 @@ export default function Navbar() {
               {item.name}
             </Link>
           ))}
+
+          {isLoading && (
+            <span
+              role="status"
+              className="px-3 text-sm text-slate-400"
+            >
+              인증 확인 중...
+            </span>
+          )}
+
+          {!isLoading && isAuthenticated && (
+            <>
+              <span
+                className="max-w-40 truncate px-2 text-sm text-slate-400"
+                title={user?.email ?? "사용자"}
+              >
+                {user?.email ?? "사용자"}
+              </span>
+
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="rounded-lg border border-slate-700 px-3 py-2 text-sm font-medium transition hover:bg-slate-800"
+              >
+                로그아웃
+              </button>
+            </>
+          )}
         </nav>
 
         <button
@@ -101,6 +166,31 @@ export default function Navbar() {
             {item.name}
           </Link>
         ))}
+
+        {isLoading && (
+          <p
+            role="status"
+            className="px-3 py-2 text-sm text-slate-400"
+          >
+            인증 확인 중...
+          </p>
+        )}
+
+        {!isLoading && isAuthenticated && (
+          <div className="space-y-3 border-t border-slate-700 pt-3">
+            <p className="break-all px-3 text-sm text-slate-400">
+              {user?.email ?? "사용자"}
+            </p>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="w-full rounded-lg border border-slate-700 px-3 py-2 text-left text-sm font-medium transition hover:bg-slate-800"
+            >
+              로그아웃
+            </button>
+          </div>
+        )}
       </nav>
     </header>
   );
