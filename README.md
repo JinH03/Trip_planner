@@ -11929,3 +11929,625 @@ API Client 수정 과정에서 기존 Health Check 함수가 누락되어 TypeSc
 단순한 로그인 API 연동에서 확장하여 토큰 관리, 전역 인증 상태, 사용자 정보 복원, 페이지 접근 제한 및 공통 인증 오류 처리를 포함하는 프론트엔드 인증 시스템을 구현하였다.
 
 인증 기능의 책임을 모듈별로 분리하고 비동기 요청의 경쟁 상태와 서버·클라이언트 간 실행 환경 차이를 고려하면서 유지보수성과 안정성을 개선하였다.
+
+# Day 39 - Trip Management: Read & Create
+
+## 1. 학습 목표 (Learning Objectives)
+
+- Next.js와 FastAPI 여행 관리 API 연동
+- TypeScript 기반 API 요청 및 응답 타입 정의
+- JWT 인증 기반 사용자별 여행 데이터 조회
+- 재사용 가능한 TripCard 컴포넌트 구현
+- 비동기 데이터 상태 관리
+- Controlled Component 기반 여행 생성 폼 구현
+- 프론트엔드 입력값 검증
+- 중복 API 요청 방지
+- Callback Props를 활용한 컴포넌트 간 데이터 전달
+- Immutable State Update를 활용한 목록 갱신
+- 사용자별 데이터 접근 권한 검증
+
+## 2. 주요 구현 기능 (Implemented Features)
+
+| 기능 | 설명 |
+|---|---|
+| Trip List | 로그인한 사용자의 여행 목록 조회 |
+| Trip Card | 여행 제목, 목적지, 날짜 및 기간 표시 |
+| Trip Creation | 새로운 여행 생성 |
+| Loading State | API 요청 진행 상태 표시 |
+| Error State | 오류 메시지 및 재시도 기능 |
+| Empty State | 여행 데이터가 없는 경우 안내 |
+| Form Validation | 필수 입력값, 글자 수 및 날짜 검증 |
+| Duplicate Submission Prevention | 동일 폼의 중복 제출 제한 |
+| State Update | 생성 성공 후 여행 목록 즉시 갱신 |
+| Responsive UI | 화면 크기에 따른 반응형 카드 배치 |
+| Authorization | 사용자별 여행 데이터 접근 제어 |
+
+## 3. 프로젝트 파일 구조
+
+```text
+frontend/src/
+├── app/
+│   └── trips/
+│       ├── layout.tsx
+│       └── page.tsx
+├── components/
+│   ├── TripCard.tsx
+│   ├── TripList.tsx
+│   └── TripCreateForm.tsx
+├── lib/
+│   ├── api.ts
+│   ├── token.ts
+│   ├── auth-events.ts
+│   └── trip.ts
+├── contexts/
+│   └── AuthContext.tsx
+└── types/
+    └── trip.ts
+```
+
+신규 파일 5개와 기존 페이지 파일 1개를 수정하였다.
+
+기존 JWT 인증 시스템, ProtectedRoute, 공통 API Client 및 백엔드 여행 API는 재사용하였다.
+
+## 4. System Architecture
+
+```text
+Browser
+   │
+   ▼
+ProtectedRoute
+   │
+   ▼
+TripsPage
+   │
+   ▼
+TripList
+   ├── TripCard
+   └── TripCreateForm
+          │
+          ▼
+      Trip API
+          │
+          ▼
+      API Client
+          │
+          ▼
+      JWT Authentication
+          │
+          ▼
+      FastAPI
+          │
+          ▼
+      PostgreSQL
+```
+
+Server Component와 Client Component의 역할을 분리하고 API 요청 로직을 별도의 모듈로 관리하였다.
+
+## 5. Backend API Integration
+
+기존 FastAPI 여행 관리 API 중 목록 조회 및 생성 기능을 프론트엔드와 연동하였다.
+
+| Method | Endpoint | Description | Status |
+|---|---|---|---|
+| GET | /trips | 사용자별 여행 목록 조회 | 200 OK |
+| POST | /trips | 새로운 여행 생성 | 201 Created |
+
+두 API 모두 JWT 인증이 필요하다.
+
+여행 상세 조회, 수정 및 삭제 기능은 이후 단계에서 연동할 예정이다.
+
+## 6. TypeScript Type Definition
+
+Backend Pydantic Schema를 기반으로 TypeScript 타입을 정의하였다.
+
+```typescript
+export interface TripCreateRequest {
+  title: string;
+  destination: string;
+  start_date: string;
+  end_date: string;
+}
+
+export interface TripResponse {
+  id: number;
+  title: string;
+  destination: string;
+  start_date: string;
+  end_date: string;
+  created_at: string;
+  destination_latitude: number | null;
+  destination_longitude: number | null;
+}
+```
+
+Python의 date 및 datetime은 JSON 응답에서 문자열로 전달되므로 TypeScript에서도 string 타입으로 정의하였다.
+
+목적지 좌표는 null일 수 있으므로 Union Type을 사용하였다.
+
+TypeScript 타입은 컴파일 단계의 안정성을 제공하지만 런타임 응답 검증을 보장하지는 않는다.
+
+## 7. Trip API Module
+
+여행 관련 HTTP 요청을 별도의 API 모듈로 분리하였다.
+
+```typescript
+export function getTrips(): Promise<TripResponse[]> {
+  return apiFetch<TripResponse[]>(
+    "/trips",
+    { method: "GET" },
+    true,
+  );
+}
+```
+
+```typescript
+export function createTrip(
+  data: TripCreateRequest,
+): Promise<TripResponse> {
+  return apiFetch<TripResponse>(
+    "/trips",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(data),
+    },
+    true,
+  );
+}
+```
+
+기존 API Client의 requiresAuth 옵션을 활용하여 JWT Authorization Header를 자동으로 추가하였다.
+
+공통 오류 처리 및 인증 만료 처리 로직도 재사용하였다.
+
+## 8. TripList Component
+
+TripList는 여행 목록 조회와 UI 상태 관리를 담당하는 Client Component이다.
+
+주요 상태:
+
+- trips: 여행 목록
+- loading: API 요청 진행 상태
+- error: 오류 메시지
+- retryCount: API 재요청 실행 기준
+- showCreateForm: 여행 생성 폼 표시 여부
+- success: 여행 생성 성공 메시지
+
+useEffect를 사용하여 컴포넌트 마운트 및 재시도 시 여행 목록을 조회하도록 구현하였다.
+
+## 9. Async State Management
+
+비동기 API 요청에 따른 네 가지 UI 상태를 구현하였다.
+
+| State | Description |
+|---|---|
+| Loading | 여행 목록 조회 중 |
+| Error | API 요청 실패 |
+| Empty | 여행 데이터 없음 |
+| Success | 여행 목록 정상 표시 |
+
+오류 발생 시 다시 시도 버튼을 제공하여 페이지 전체를 새로고침하지 않고 API 요청을 재실행할 수 있도록 하였다.
+
+## 10. Effect Cleanup
+
+비동기 요청 처리 과정에서 이전 요청의 응답이 불필요한 상태 변경을 발생시키지 않도록 Cleanup Function을 적용하였다.
+
+```typescript
+useEffect(() => {
+  let cancelled = false;
+
+  async function loadTrips() {
+    try {
+      const data = await getTrips();
+
+      if (!cancelled) {
+        setTrips(data);
+      }
+    } catch (error) {
+      // Error handling
+    }
+  }
+
+  void loadTrips();
+
+  return () => {
+    cancelled = true;
+  };
+}, [retryCount]);
+```
+
+컴포넌트가 언마운트되거나 Effect가 다시 실행될 때 이전 요청의 결과를 무시하도록 설계하였다.
+
+실제 HTTP 요청 자체를 취소하는 AbortController 방식과는 구분된다.
+
+## 11. TripCard Component
+
+개별 여행 데이터를 표시하는 재사용 가능한 컴포넌트를 구현하였다.
+
+TripCard는 API 호출을 직접 수행하지 않고 부모 컴포넌트로부터 TripResponse 객체를 Props로 전달받는다.
+
+표시 정보:
+
+- 여행 제목
+- 여행 목적지
+- 여행 시작일
+- 여행 종료일
+- 여행 기간
+
+여행 기간은 종료일과 시작일의 차이에 1을 더하여 계산하였다.
+
+```typescript
+const duration =
+  Math.round(
+    (Date.parse(endDate) - Date.parse(startDate))
+      / 86400000,
+  ) + 1;
+```
+
+당일 여행과 숙박 여행을 구분하여 표시하였다.
+
+## 12. Responsive Design
+
+Tailwind CSS의 반응형 Grid를 적용하였다.
+
+```tsx
+<div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+```
+
+| Device | Grid Columns |
+|---|---|
+| Mobile | 1 |
+| Tablet | 2 |
+| Desktop | 3 |
+
+여행 목록을 다양한 화면 크기에서 사용할 수 있도록 구현하였다.
+
+## 13. TripCreateForm Component
+
+여행 생성 폼을 별도의 Client Component로 구현하였다.
+
+사용자 입력값:
+
+- 여행 제목
+- 여행 목적지
+- 시작일
+- 종료일
+
+Controlled Component 패턴을 적용하여 입력값을 React State로 관리하였다.
+
+여행 생성 폼은 기존 여행 목록 페이지 내부에서 열고 닫을 수 있도록 구성하였다.
+
+## 14. Form Validation
+
+프론트엔드에서 다음 입력값 검증을 수행하였다.
+
+- 필수 입력값 검증
+- 공백 문자열 제거 및 검증
+- 제목 및 목적지 최대 200자 제한
+- 시작일 및 종료일 입력 확인
+- 종료일이 시작일보다 빠른 경우 요청 제한
+
+HTML 기본 검증과 JavaScript 검증을 함께 적용하였다.
+
+프론트엔드 검증은 사용자 경험을 개선하기 위한 것이며 보안 및 데이터 무결성을 위한 최종 검증은 백엔드에서 수행해야 한다.
+
+## 15. Duplicate Submission Prevention
+
+useState와 useRef를 함께 사용하여 동일한 폼의 중복 제출을 제한하였다.
+
+```typescript
+const submitting = useRef(false);
+
+if (submitting.current) {
+  return;
+}
+
+submitting.current = true;
+```
+
+API 요청 진행 중에는 입력 필드와 제출 버튼을 비활성화하였다.
+
+useRef를 활용하여 React 리렌더링 이전에도 중복 요청을 제한하도록 구현하였다.
+
+서버 수준의 완전한 중복 생성 방지를 위해서는 Idempotency Key 등의 추가 설계가 필요하다.
+
+## 16. Derived State
+
+여행 기간은 시작일과 종료일을 기반으로 계산할 수 있으므로 별도의 State에 저장하지 않았다.
+
+기존 상태로부터 계산할 수 있는 값을 Derived State로 처리하여 불필요한 상태 관리와 데이터 불일치 가능성을 줄였다.
+
+## 17. Parent-Child Communication
+
+Callback Props를 활용하여 여행 생성 결과를 부모 컴포넌트에 전달하였다.
+
+```tsx
+<TripCreateForm
+  onCreated={handleTripCreated}
+  onCancel={() => setShowCreateForm(false)}
+/>
+```
+
+TripCreateForm은 입력값과 생성 요청을 관리하고 TripList는 전체 여행 목록과 폼 표시 상태를 관리한다.
+
+컴포넌트 간 책임을 분리하고 단방향 데이터 흐름을 유지하였다.
+
+## 18. Immutable State Update
+
+여행 생성 성공 후 서버에서 반환한 TripResponse를 기존 목록에 추가하였다.
+
+```typescript
+setTrips((previous) => [
+  trip,
+  ...previous.filter(
+    (item) => item.id !== trip.id,
+  ),
+]);
+```
+
+기존 배열을 직접 변경하지 않고 새로운 배열을 생성하였다.
+
+동일한 ID의 항목이 중복 표시되는 것을 방지하고 별도의 GET 요청 없이 여행 목록을 갱신하였다.
+
+서버의 성공 응답 이후 UI를 갱신하므로 Optimistic Update와는 구분된다.
+
+## 19. Authentication & Authorization
+
+기존 JWT 인증 시스템과 ProtectedRoute를 재사용하였다.
+
+백엔드는 현재 로그인한 사용자의 ID를 기준으로 여행 데이터를 조회한다.
+
+```python
+db.query(Trip).filter(
+    Trip.user_id == current_user.id
+).all()
+```
+
+여행 생성 요청에는 user_id를 포함하지 않고 서버가 검증한 인증 정보를 사용하도록 구성하였다.
+
+프론트엔드 페이지 접근 제한과 백엔드 리소스 접근 권한 검증을 분리하였다.
+
+이를 통해 사용자별 데이터 격리를 지원하도록 설계하였다.
+
+## 20. Troubleshooting
+
+### Backend Connection Failure
+
+Problem:
+
+```text
+Invoke-RestMethod:
+원격 서버에 연결할 수 없습니다.
+```
+
+Troubleshooting:
+
+- Docker 서비스 실행 상태 확인
+- PostgreSQL 및 Redis 실행
+- Uvicorn을 통한 FastAPI 서버 실행
+- Backend Health Check 확인
+- Frontend와 Backend 실행 환경 분리
+
+Backend와 Frontend를 연동하기 위해서는 API 서버와 관련 데이터베이스 서비스가 정상적으로 실행되어 있어야 한다.
+
+연결 실패의 정확한 원인은 별도의 실행 로그 확인이 필요하다.
+
+## 21. Testing & Verification
+
+### 확인된 기능
+
+- [x] 여행 목록 조회 및 생성 기능 기본 동작
+- [x] 여행 관리 페이지 연동
+
+### 최종 검증 항목
+
+- [ ] GET /trips 200 응답 확인
+- [ ] POST /trips 201 응답 확인
+- [ ] Loading, Error, Empty State 개별 검증
+- [ ] 입력값 검증 및 중복 제출 제한
+- [ ] 여행 생성 후 목록 즉시 갱신
+- [ ] 새로고침 후 데이터 유지
+- [ ] 사용자별 여행 목록 격리
+- [ ] 다른 사용자의 여행 ID 접근 거부
+- [ ] 인증되지 않은 API 요청 거부
+- [ ] ESLint 검사
+- [ ] TypeScript 검사
+- [ ] Production Build
+- [ ] Production Server 실행
+
+개별 검증 결과에 따라 체크리스트를 업데이트한다.
+
+## 22. Technical Improvements
+
+향후 개선 예정 사항:
+
+- 여행 상세 조회, 수정 및 삭제
+- 명시적인 여행 목록 정렬 정책
+- AbortController 기반 요청 취소
+- 서버 수준의 Idempotency 처리
+- 서버 응답 런타임 검증
+- 자동화된 프론트엔드 통합 테스트
+- 대량 여행 데이터에 대한 Pagination
+- 서버 상태 관리 라이브러리 도입 검토
+
+## 23. Tech Stack
+
+Frontend:
+
+- Next.js
+- React
+- TypeScript
+- Tailwind CSS
+- Fetch API
+
+Backend:
+
+- FastAPI
+- Pydantic
+- SQLAlchemy
+- PostgreSQL
+- Redis
+- JWT
+
+Infrastructure:
+
+- Docker
+- Docker Compose
+- Git
+- GitHub
+
+## 24. Learning Outcomes
+
+Day39에서는 기존 인증 시스템을 실제 여행 관리 기능에 적용하였다.
+
+프론트엔드와 백엔드의 API 계약을 기반으로 타입을 정의하고, 컴포넌트 책임 분리와 비동기 상태 관리를 통해 여행 목록 조회 및 생성 기능을 구현하였다.
+
+특히 사용자별 데이터 접근 제어, 입력값 검증, 중복 제출 제한, Callback Props 및 Immutable State Update를 활용하여 서비스의 사용성과 유지보수성을 개선하였다.
+
+## 25. Next Step
+
+Day 40 - Trip Management: Detail, Update & Delete
+
+- 여행 상세 페이지 구현
+- Dynamic Route 적용
+- 여행 상세 조회 API 연동
+- 여행 수정 기능
+- 여행 삭제 기능
+- 삭제 확인 UI
+- HTTP 204 No Content 처리
+- 리소스 접근 권한 검증
+
+## Day 40 — Trip Detail, Update & Delete
+
+### 개발 목표
+
+- 여행 상세 페이지 및 동적 라우팅 구현
+- 날짜별 여행 일정 렌더링
+- 여행 수정 및 삭제 API 연동
+- 여행 CRUD 기능 완성
+- 사용자별 여행 데이터 접근 제어
+
+### 주요 구현 기능
+
+#### 1. Dynamic Routing
+
+- Next.js App Router의 `/trips/[tripId]` 동적 라우팅 구현
+- URL Parameter를 통한 여행 ID 식별
+- 잘못된 ID에 대한 유효성 검증 및 404 처리
+- ProtectedRoute를 활용한 비로그인 사용자 접근 제한
+- TripCard와 여행 상세 페이지 연결
+
+#### 2. Trip Detail
+
+- GET `/trips/{trip_id}/detail` API 연동
+- 여행 제목, 목적지, 시작일 및 종료일 표시
+- 여행 기간 자동 계산
+- 날짜별 여행 일정 및 세부 정보 렌더링
+- Loading, Error, Empty State 및 재시도 기능 구현
+
+#### 3. Trip Update
+
+- PUT `/trips/{trip_id}` API 연동
+- 기존 여행 데이터를 활용한 Controlled Form 초기화
+- Dirty State Detection을 통한 불필요한 수정 요청 방지
+- 제목, 목적지 및 여행 날짜 유효성 검증
+- 여행 기간 변경 시 사용자 확인 절차 제공
+- useRef를 활용한 중복 제출 방지
+- 수정 성공 후 상세 데이터 재조회
+
+#### 4. Trip Delete
+
+- DELETE `/trips/{trip_id}` API 연동
+- 삭제 전 사용자 확인 UI 구현
+- 삭제 요청 중 중복 요청 및 수정 기능 제한
+- 삭제 성공 후 router.replace()를 활용한 목록 페이지 이동
+- 삭제 실패 및 네트워크 오류 처리
+
+#### 5. API Client 개선
+
+- HTTP 204 No Content 응답 처리
+- 응답 본문이 없는 요청에 대한 JSON Parsing 오류 방지
+- 기존 JWT Bearer 인증 및 공통 API 오류 처리 구조 재사용
+- TypeScript Generic 기반 API 응답 타입 관리
+
+### API Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | /trips | 여행 생성 |
+| GET | /trips | 내 여행 목록 조회 |
+| GET | /trips/{trip_id} | 여행 기본 정보 조회 |
+| GET | /trips/{trip_id}/detail | 여행 상세 및 날짜별 일정 조회 |
+| PUT | /trips/{trip_id} | 여행 수정 |
+| DELETE | /trips/{trip_id} | 여행 삭제 |
+
+### Frontend Structure
+
+```text
+frontend/src/
+├── app/
+│   └── trips/
+│       └── [tripId]/
+│           └── page.tsx
+├── components/
+│   ├── TripCard.tsx
+│   ├── TripDetail.tsx
+│   ├── TripEditForm.tsx
+│   └── TripDeleteButton.tsx
+├── lib/
+│   ├── api.ts
+│   └── trip.ts
+└── types/
+    └── trip.ts
+```
+
+### Technical Decisions
+
+- Dynamic Routing을 통한 여행별 상세 URL 구성
+- Server Component와 Client Component의 역할 분리
+- 수정 및 삭제 기능의 컴포넌트 분리를 통한 관심사 분리
+- Mutation 이후 Refetch를 통한 서버 데이터 동기화
+- JWT 인증 및 백엔드 소유권 검증을 활용한 사용자별 데이터 보호
+- useRef 기반 요청 잠금과 useState 기반 UI 상태 관리
+
+### Troubleshooting
+
+| Issue | Cause / Investigation | Solution |
+|---|---|---|
+| TS2306: File is not a module | 모듈로 인식할 수 없는 파일 | 컴포넌트 코드 및 export 구문 확인 |
+| TS2305: No exported member | API 함수 export 누락 가능성 | API 모듈 및 import/export 확인 |
+| TS7006: Implicit any | 응답 타입 연결 누락에 따른 타입 추론 실패 가능성 | TypeScript 응답 인터페이스 연결 |
+| HTTP 204 JSON Parsing | 응답 본문이 없는 DELETE 요청 | 204 응답 분기 처리 |
+| FastAPI Connection Failure | 백엔드 서버 연결 불가 | Uvicorn 실행 및 포트 확인 |
+| Readiness Degraded | PostgreSQL 및 Redis 연결 실패 | Docker 서비스 및 연결 상태 확인 |
+| Docker Engine Connection Failure | Docker Linux Engine 연결 불가 | Docker Desktop 실행 및 Engine 상태 확인 |
+
+### Verification Checklist
+
+- [ ] ESLint
+- [ ] TypeScript Type Check
+- [ ] Next.js Route Type Generation
+- [ ] Production Build
+- [ ] Trip CRUD Integration Test
+- [ ] JWT Authentication Test
+- [ ] Resource Ownership Verification
+- [ ] HTTP 204 Response Handling
+
+### Learning Outcomes
+
+- Next.js Dynamic Routing
+- React Controlled Components
+- Dirty State Detection
+- Component Composition
+- Callback Props
+- Mutation and Refetch
+- REST API CRUD Integration
+- HTTP Status Code Handling
+- Resource Ownership and IDOR Prevention
+- Production Build Verification
+
+### Next Step
+
+Day 41 — 날짜별 여행 일정 생성, 수정 및 삭제 기능 구현

@@ -1,4 +1,6 @@
 
+import Link from "next/link";
+
 import type { TripResponse } from "@/types/trip";
 
 interface TripCardProps {
@@ -19,9 +21,11 @@ function getTripDuration(
   const millisecondsPerDay =
     1000 * 60 * 60 * 24;
 
-  return Math.round(
-    (end - start) / millisecondsPerDay,
-  ) + 1;
+  return (
+    Math.round(
+      (end - start) / millisecondsPerDay,
+    ) + 1
+  );
 }
 
 export default function TripCard({
@@ -67,9 +71,13 @@ export default function TripCard({
 
       <div className="mt-auto pt-6">
         <div className="border-t border-slate-100 pt-4">
-          <span className="text-sm font-medium text-slate-400">
-            상세 보기 · 준비 중
-          </span>
+          <Link
+            href={`/trips/${trip.id}`}
+            aria-label={`${trip.title} 상세 보기`}
+            className="inline-flex items-center text-sm font-semibold text-blue-600 transition hover:text-blue-800"
+          >
+            상세 보기 →
+          </Link>
         </div>
       </div>
     </article>
