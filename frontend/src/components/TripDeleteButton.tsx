@@ -1,7 +1,6 @@
-
 "use client";
 
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import { deleteTrip } from "@/lib/trip";
@@ -10,15 +9,18 @@ import { ApiError } from "@/lib/api";
 interface TripDeleteButtonProps {
   tripId: number;
   tripTitle: string;
+  disabled?: boolean;
   onDeletingChange: (deleting: boolean) => void;
 }
 
 export default function TripDeleteButton({
   tripId,
   tripTitle,
+  disabled = false,
   onDeletingChange,
 }: TripDeleteButtonProps) {
   const router = useRouter();
+  const confirmId = useId();
 
   const [showConfirm, setShowConfirm] =
     useState(false);
@@ -26,11 +28,16 @@ export default function TripDeleteButton({
   const [deleting, setDeleting] =
     useState(false);
 
-  const [error, setError] = useState("");
+  const [error, setError] =
+    useState("");
 
   const submitting = useRef(false);
 
   function handleOpen() {
+    if (disabled || submitting.current) {
+      return;
+    }
+
     setError("");
     setShowConfirm(true);
   }
@@ -45,7 +52,7 @@ export default function TripDeleteButton({
   }
 
   async function handleDelete() {
-    if (submitting.current) {
+    if (disabled || submitting.current) {
       return;
     }
 
@@ -53,6 +60,7 @@ export default function TripDeleteButton({
 
     setDeleting(true);
     setError("");
+
     onDeletingChange(true);
 
     try {
@@ -76,6 +84,7 @@ export default function TripDeleteButton({
 
       submitting.current = false;
       setDeleting(false);
+
       onDeletingChange(false);
     }
   }
@@ -85,8 +94,8 @@ export default function TripDeleteButton({
       <button
         type="button"
         onClick={handleOpen}
-        disabled={deleting}
-        className="rounded-lg border border-red-200 px-5 py-3 text-sm font-semibold text-red-600 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+        disabled={disabled || deleting}
+        className="rounded-lg border border-red-200 bg-white px-5 py-3 text-sm font-semibold text-red-600 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
       >
         🗑️ 여행 삭제
       </button>
@@ -94,19 +103,24 @@ export default function TripDeleteButton({
       {showConfirm && (
         <div
           role="group"
-          aria-labelledby="delete-confirm-title"
+          aria-labelledby={confirmId}
           className="mt-4 rounded-xl border border-red-200 bg-red-50 p-5"
         >
           <h3
-            id="delete-confirm-title"
+            id={confirmId}
             className="font-bold text-red-800"
           >
             여행을 삭제하시겠습니까?
           </h3>
 
-          <p className="mt-3 break-words text-sm text-red-700">
-            &quot;{tripTitle}&quot; 여행과 관련
-            날짜 및 일정이 삭제될 수 있습니다.
+          <p className="mt-2 break-words text-sm text-red-700">
+            &quot;{tripTitle}&quot; 여행이
+            삭제됩니다.
+          </p>
+
+          <p className="mt-2 text-sm text-red-700">
+            여행에 포함된 날짜 및 일정도 함께
+            삭제될 수 있습니다.
           </p>
 
           <p className="mt-2 text-sm font-semibold text-red-700">
@@ -116,7 +130,7 @@ export default function TripDeleteButton({
           {error && (
             <p
               role="alert"
-              className="mt-4 rounded-lg bg-white p-3 text-sm text-red-700"
+              className="mt-3 rounded-lg bg-white p-3 text-sm text-red-700"
             >
               {error}
             </p>
@@ -127,7 +141,7 @@ export default function TripDeleteButton({
               type="button"
               onClick={handleCancel}
               disabled={deleting}
-              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
             >
               취소
             </button>
@@ -135,12 +149,12 @@ export default function TripDeleteButton({
             <button
               type="button"
               onClick={handleDelete}
-              disabled={deleting}
-              className="rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={disabled || deleting}
+              className="rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {deleting
                 ? "삭제 중..."
-                : "삭제하기"}
+                : "여행 삭제하기"}
             </button>
           </div>
         </div>

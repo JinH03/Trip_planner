@@ -1,12 +1,11 @@
-
 "use client";
 
 import Link from "next/link";
-
 import { useEffect, useState } from "react";
 
 import TripEditForm from "@/components/TripEditForm";
 import TripDeleteButton from "@/components/TripDeleteButton";
+import TripDayCard from "@/components/TripDayCard";
 
 import { getTripDetail } from "@/lib/trip";
 import { ApiError } from "@/lib/api";
@@ -23,23 +22,15 @@ function formatDate(date: string): string {
   return date.replaceAll("-", ".");
 }
 
-function formatTime(
-  time: string | null,
-): string {
-  return time ? time.slice(0, 5) : "미정";
-}
-
 function getTripDuration(
   startDate: string,
   endDate: string,
 ): number {
-  return (
-    Math.round(
-      (Date.parse(endDate) -
-        Date.parse(startDate)) /
-        86400000,
-    ) + 1
-  );
+  return Math.round(
+    (Date.parse(endDate) -
+      Date.parse(startDate)) /
+      86400000,
+  ) + 1;
 }
 
 export default function TripDetail({
@@ -48,9 +39,17 @@ export default function TripDetail({
   const [trip, setTrip] =
     useState<TripDetailResponse | null>(null);
 
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [retryCount, setRetryCount] = useState(0);
+  const [loading, setLoading] =
+    useState(true);
+
+  const [refreshing, setRefreshing] =
+    useState(false);
+
+  const [error, setError] =
+    useState("");
+
+  const [retryCount, setRetryCount] =
+    useState(0);
 
   const [isEditing, setIsEditing] =
     useState(false);
@@ -58,7 +57,21 @@ export default function TripDetail({
   const [isDeleting, setIsDeleting] =
     useState(false);
 
-  const [success, setSuccess] = useState("");
+  const [activeDayId, setActiveDayId] =
+    useState<number | null>(null);
+
+  const [success, setSuccess] =
+    useState("");
+
+  const isScheduleBusy =
+    activeDayId !== null;
+
+  const isTripBusy =
+    isEditing ||
+    isDeleting ||
+    refreshing ||
+    isScheduleBusy ||
+    Boolean(error);
 
   useEffect(() => {
     let cancelled = false;
@@ -69,6 +82,7 @@ export default function TripDetail({
 
         if (!cancelled) {
           setTrip(data);
+          setError("");
         }
       } catch (err) {
         if (cancelled) {
@@ -77,6 +91,8 @@ export default function TripDetail({
 
         if (err instanceof ApiError) {
           if (err.status === 404) {
+            setTrip(null);
+
             setError(
               "여행을 찾을 수 없거나 접근 권한이 없습니다.",
             );
@@ -91,6 +107,7 @@ export default function TripDetail({
       } finally {
         if (!cancelled) {
           setLoading(false);
+          setRefreshing(false);
         }
       }
     }
@@ -104,8 +121,16 @@ export default function TripDetail({
 
   function handleRetry() {
     setError("");
-    setLoading(true);
-    setRetryCount((previous) => previous + 1);
+
+    if (trip) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
+
+    setRetryCount(
+      (previous) => previous + 1,
+    );
   }
 
   function handleUpdated() {
@@ -118,13 +143,40 @@ export default function TripDetail({
     handleRetry();
   }
 
+  function handleScheduleChanged() {
+    setSuccess(
+      "여행 일정이 성공적으로 반영되었습니다.",
+    );
+
+    handleRetry();
+  }
+
   function handleEdit() {
-    if (isDeleting) {
+    if (isTripBusy) {
       return;
     }
 
     setSuccess("");
     setIsEditing(true);
+  }
+
+  function handleDayBusyChange(
+    dayId: number,
+    busy: boolean,
+  ) {
+    if (busy) {
+      setSuccess("");
+
+      setActiveDayId(
+        (previous) => previous ?? dayId,
+      );
+    } else {
+      setActiveDayId((previous) =>
+        previous === dayId
+          ? null
+          : previous,
+      );
+    }
   }
 
   const duration = trip
@@ -143,12 +195,50 @@ export default function TripDetail({
         ← 내 여행 목록으로
       </Link>
 
-      {success && (
+      {success && !error && (
         <div
           role="status"
           className="mb-6 rounded-lg border border-green-200 bg-green-50 p-4 text-sm font-medium text-green-700"
         >
           {success}
+        </div>
+      )}
+
+      {refreshing && (
+        <div
+          role="status"
+          className="mb-6 flex items-center gap-3 rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm font-medium text-blue-700"
+        >
+          <div className="h-5 w-5 animate-spin rounded-full border-2 border-blue-200 border-t-blue-600" />
+
+          최신 여행 정보를 불러오고 있습니다...
+        </div>
+      )}
+
+      {error && (
+        <div className="mb-6 rounded-xl border border-red-200 bg-red-50 p-5">
+          <p
+            role="alert"
+            className="font-medium text-red-700"
+          >
+            {error}
+          </p>
+
+          {trip && (
+            <p className="mt-2 text-sm text-red-600">
+              현재 표시된 정보가 최신 상태가 아닐 수
+              있습니다. 다시 조회해 주세요.
+            </p>
+          )}
+
+          <button
+            type="button"
+            onClick={handleRetry}
+            disabled={loading || refreshing}
+            className="mt-4 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+          >
+            다시 시도
+          </button>
         </div>
       )}
 
@@ -162,23 +252,6 @@ export default function TripDetail({
           <p className="text-slate-500">
             여행 정보를 불러오고 있습니다...
           </p>
-        </div>
-      ) : error ? (
-        <div className="rounded-2xl border border-red-200 bg-red-50 p-8 text-center">
-          <p
-            role="alert"
-            className="font-medium text-red-700"
-          >
-            {error}
-          </p>
-
-          <button
-            type="button"
-            onClick={handleRetry}
-            className="mt-4 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700"
-          >
-            다시 시도
-          </button>
         </div>
       ) : trip ? (
         <>
@@ -225,7 +298,7 @@ export default function TripDetail({
                 <button
                   type="button"
                   onClick={handleEdit}
-                  disabled={isDeleting}
+                  disabled={isTripBusy}
                   className="rounded-lg bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   ✏️ 여행 수정
@@ -234,13 +307,28 @@ export default function TripDetail({
                 <TripDeleteButton
                   tripId={trip.id}
                   tripTitle={trip.title}
+                  disabled={
+                    isScheduleBusy ||
+                    refreshing ||
+                    Boolean(error)
+                  }
                   onDeletingChange={setIsDeleting}
                 />
               </div>
+
+              {isScheduleBusy && (
+                <p className="mt-4 text-sm text-slate-500">
+                  일정 작업을 완료하거나 취소한 후
+                  여행 정보를 변경할 수 있습니다.
+                </p>
+              )}
             </article>
           )}
 
-          <section className="mt-10">
+          <section
+            aria-busy={refreshing}
+            className="mt-10"
+          >
             <div className="mb-6 flex items-center justify-between">
               <h2 className="text-2xl font-bold text-slate-900">
                 여행 일정
@@ -260,72 +348,29 @@ export default function TripDetail({
             ) : (
               <div className="space-y-5">
                 {trip.days.map((day) => (
-                  <article
+                  <TripDayCard
                     key={day.id}
-                    className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
-                  >
-                    <div className="flex flex-wrap items-center gap-4">
-                      <span className="rounded-lg bg-blue-50 px-4 py-3 text-sm font-bold text-blue-700">
-                        DAY {day.day_number}
-                      </span>
-
-                      <div>
-                        <h3 className="font-bold text-slate-900">
-                          {formatDate(day.date)}
-                        </h3>
-
-                        <p className="mt-1 text-sm text-slate-500">
-                          일정 {day.schedules.length}개
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="mt-5 border-t border-slate-100 pt-5">
-                      {day.schedules.length === 0 ? (
-                        <p className="py-3 text-sm text-slate-400">
-                          등록된 일정이 없습니다.
-                        </p>
-                      ) : (
-                        <div className="space-y-3">
-                          {day.schedules.map(
-                            (schedule) => (
-                              <div
-                                key={schedule.id}
-                                className="rounded-lg bg-slate-50 p-4"
-                              >
-                                <p className="font-semibold text-slate-900">
-                                  {schedule.title}
-                                </p>
-
-                                <p className="mt-2 text-sm text-slate-500">
-                                  🕒{" "}
-                                  {formatTime(
-                                    schedule.start_time,
-                                  )}
-                                  {" ~ "}
-                                  {formatTime(
-                                    schedule.end_time,
-                                  )}
-                                </p>
-
-                                {schedule.place && (
-                                  <p className="mt-2 break-words text-sm text-slate-600">
-                                    📍 {schedule.place}
-                                  </p>
-                                )}
-
-                                {schedule.memo && (
-                                  <p className="mt-2 whitespace-pre-wrap break-words text-sm text-slate-500">
-                                    {schedule.memo}
-                                  </p>
-                                )}
-                              </div>
-                            ),
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </article>
+                    day={day}
+                    onScheduleChanged={
+                      handleScheduleChanged
+                    }
+                    onBusyChange={(busy) =>
+                      handleDayBusyChange(
+                        day.id,
+                        busy,
+                      )
+                    }
+                    disabled={
+                      isEditing ||
+                      isDeleting ||
+                      refreshing ||
+                      Boolean(error) ||
+                      (
+                        activeDayId !== null &&
+                        activeDayId !== day.id
+                      )
+                    }
+                  />
                 ))}
               </div>
             )}

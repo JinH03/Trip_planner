@@ -12551,3 +12551,171 @@ frontend/src/
 ### Next Step
 
 Day 41 — 날짜별 여행 일정 생성, 수정 및 삭제 기능 구현
+
+## Day 41 — Schedule Management & Itinerary Optimization
+
+### 목표
+
+여행 상세 페이지에서 날짜별 일정을 관리할 수 있도록 프론트엔드와 FastAPI Schedule API를 연동하고, 시간 충돌 검증 및 일정 순서 변경 기능을 구현한다.
+
+### 구현 기능
+
+- 날짜별 일정 조회 및 표시
+- 일정 생성, 수정, 삭제 기능
+- 일정 제목, 시작 시간, 종료 시간, 장소, 메모 입력
+- 시작 시간과 종료 시간의 유효성 검증
+- 동일 날짜 내 일정 시간 충돌 검사
+- 일정 수정 시 자기 자신을 충돌 검사에서 제외
+- 수동 일정 순서 변경 및 DB 저장
+- 시작 시간 기준 정렬
+- 시간 미정 일정 지원
+- 삭제 확인 UI
+- 중복 API 요청 방지
+- 날짜 간 동시 작업 제한
+- 일정 작업 중 여행 수정 및 삭제 제한
+- 데이터 재조회 중 기존 화면 유지
+- API 오류 처리 및 재조회 기능
+
+### API Integration
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/trip-days/{trip_day_id}/schedules` | 날짜별 일정 조회 |
+| GET | `/trip-days/{trip_day_id}/schedules/{schedule_id}` | 개별 일정 조회 |
+| POST | `/trip-days/{trip_day_id}/schedules` | 일정 생성 |
+| PUT | `/trip-days/{trip_day_id}/schedules/{schedule_id}` | 일정 수정 |
+| DELETE | `/trip-days/{trip_day_id}/schedules/{schedule_id}` | 일정 삭제 |
+| PUT | `/trip-days/{trip_day_id}/schedules/reorder` | 일정 순서 변경 |
+| GET | `/trips/{trip_id}/detail` | 여행 상세 데이터 재조회 |
+
+모든 일정 관리 API는 기존 JWT 인증 기반 API Client를 사용한다.
+
+### Frontend Architecture
+
+```text
+frontend/src/
+├── components/
+│   ├── TripDetail.tsx
+│   ├── TripDayCard.tsx
+│   ├── TripDeleteButton.tsx
+│   ├── ScheduleCreateForm.tsx
+│   ├── ScheduleEditForm.tsx
+│   └── ScheduleDeleteButton.tsx
+├── lib/
+│   └── schedule.ts
+├── types/
+│   ├── trip.ts
+│   └── schedule.ts
+└── utils/
+    └── schedule.ts
+```
+
+### Technical Decisions
+
+#### 1. Component Separation
+
+일정 생성, 수정, 삭제 기능을 독립적인 컴포넌트로 분리하여 유지보수성과 재사용성을 높였다.
+
+#### 2. Schedule Conflict Detection
+
+두 일정의 시간 범위가 겹치는지 다음 조건으로 검사한다.
+
+```typescript
+existingStart < newEnd &&
+existingEnd > newStart
+```
+
+종료 시간과 다음 일정의 시작 시간이 동일한 경우에는 충돌로 처리하지 않는다.
+
+프론트엔드 검증은 사용자 경험 개선을 위해 사용하며, 최종 데이터 검증은 백엔드에서 수행한다.
+
+#### 3. Manual and Time-based Sorting
+
+- Manual Sorting: order_index 기준 정렬
+- Time-based Sorting: start_time 기준 정렬
+- 수동 순서 변경 시 전체 일정의 order_index를 재할당하여 서버에 저장
+- 시간순 정렬은 클라이언트 표시 순서만 변경
+
+#### 4. State Lifting
+
+TripDetail 컴포넌트에서 activeDayId 상태를 관리하여 날짜 간 작업 충돌을 제한한다.
+
+일정 생성 또는 수정 중에는 다른 날짜의 일정 작업과 여행 자체의 수정 및 삭제 작업을 제한한다.
+
+#### 5. Background Refresh
+
+최초 로딩과 데이터 재조회 상태를 분리하였다.
+
+일정 변경 후 기존 화면을 유지하면서 최신 데이터를 조회하여 컴포넌트의 정렬 상태가 불필요하게 초기화되는 문제를 개선하였다.
+
+#### 6. Duplicate Request Prevention
+
+useState를 사용하여 요청 진행 상태를 화면에 반영하고, useRef를 사용하여 동일 컴포넌트에서 중복 요청이 발생하는 것을 방지한다.
+
+### Troubleshooting
+
+#### Windows Port Binding Error — WinError 10013
+
+- 증상: 로컬 Uvicorn 실행 시 8000번 포트 바인딩 오류 발생
+- 확인 사항: Docker API 컨테이너가 동일한 포트를 사용 중인 상태
+- 대응: Docker API 컨테이너를 중지하고 로컬 FastAPI 서버를 실행하도록 개발 환경을 분리
+
+```powershell
+docker compose stop api
+```
+
+#### TypeScript TS2741 — Missing Required Property
+
+- 증상: TripDayCard의 필수 onBusyChange Props가 전달되지 않아 타입 검사 실패
+- 원인: 자식 컴포넌트의 인터페이스 변경 사항이 부모 컴포넌트에 반영되지 않음
+- 대응: TripDetail에서 activeDayId 상태와 Callback을 연결
+
+```tsx
+onBusyChange={(busy) =>
+  handleDayBusyChange(day.id, busy)
+}
+```
+
+#### ESLint — Unused Import
+
+- 증상: getScheduleErrorMessage 함수의 미사용 import 경고
+- 대응: 일정 생성 및 수정 컴포넌트의 API 오류 처리 로직에 해당 함수를 연결
+
+### Verification
+
+검증 명령어:
+
+```bash
+npm run lint
+npx next typegen
+npx tsc --noEmit
+npm run build
+```
+
+검증 대상:
+
+- 일정 CRUD 및 데이터 영속성
+- 일정 시간 유효성 및 충돌 검사
+- 일정 순서 변경
+- 수동 정렬 및 시간순 정렬
+- 중복 요청 및 UI 작업 충돌 방지
+- JWT 인증 및 리소스 소유권 검증
+- 네트워크 오류 처리
+- Production Build
+
+### Known Limitations
+
+- UI 작업 잠금은 동일 페이지를 기준으로 동작한다.
+- 여러 브라우저 탭의 동시 수정에 대한 별도의 동시성 제어는 구현하지 않았다.
+- 페이지 이탈 시 미저장 입력을 보호하는 기능은 추가 개선이 필요하다.
+- 장소 검색 API와 일정 장소 선택 UI는 이후 단계에서 연동할 예정이다.
+
+### Next Step
+
+Day 42 — Place Search & Schedule Place Integration
+
+- 장소 검색 API 연동
+- 장소 검색 결과 표시
+- 검색 결과에서 장소 선택
+- 일정과 장소 데이터 연결
+- 장소 상세 정보 표시
