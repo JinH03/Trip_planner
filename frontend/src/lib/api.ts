@@ -4,13 +4,8 @@ import type {
   ReadinessResponse,
 } from "@/types/health";
 
-import {
-  getAccessToken,
-} from "@/lib/token";
-
-import {
-  notifyAuthExpired,
-} from "@/lib/auth-events";
+import { getAccessToken } from "@/lib/token";
+import { notifyAuthExpired } from "@/lib/auth-events";
 
 export const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_BASE_URL ||
@@ -108,13 +103,22 @@ export async function apiFetch<T>(
     );
   }
 
+  // Day40: 응답 본문이 없는 성공 응답 처리
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
   return (await response.json()) as T;
 }
 
 export function getHealth(): Promise<HealthResponse> {
-  return apiFetch<HealthResponse>("/health/live");
+  return apiFetch<HealthResponse>(
+    "/health/live",
+  );
 }
 
 export function getReadiness(): Promise<ReadinessResponse> {
-  return apiFetch<ReadinessResponse>("/health/ready");
+  return apiFetch<ReadinessResponse>(
+    "/health/ready",
+  );
 }
