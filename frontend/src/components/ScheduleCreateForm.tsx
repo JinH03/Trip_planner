@@ -1,10 +1,20 @@
 "use client";
 
-import { useId, useRef, useState } from "react";
+import {
+  useId,
+  useRef,
+  useState,
+} from "react";
+
 import type { FormEvent } from "react";
 
+import PlaceSearch from "@/components/PlaceSearch";
+import SelectedPlaceCard from "@/components/SelectedPlaceCard";
+
 import { createSchedule } from "@/lib/schedule";
+import { createPlace } from "@/lib/place";
 import { ApiError } from "@/lib/api";
+
 import {
   findScheduleConflict,
   getScheduleErrorMessage,
@@ -12,12 +22,16 @@ import {
 
 import type {
   ScheduleResponse,
-} from "@/types/schedule";
-import type {
   ScheduleCreateRequest,
 } from "@/types/schedule";
 
+import type {
+  PlaceSearchResult,
+  PlaceResponse,
+} from "@/types/place";
+
 interface ScheduleCreateFormProps {
+  tripId: number;
   tripDayId: number;
   nextOrderIndex: number;
   schedules: ScheduleResponse[];
@@ -25,7 +39,10 @@ interface ScheduleCreateFormProps {
   onCancel: () => void;
 }
 
+type PlaceMode = "manual" | "search";
+
 export default function ScheduleCreateForm({
+  tripId,
   tripDayId,
   nextOrderIndex,
   schedules,
@@ -40,10 +57,58 @@ export default function ScheduleCreateForm({
   const [place, setPlace] = useState("");
   const [memo, setMemo] = useState("");
 
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [placeMode, setPlaceMode] =
+    useState<PlaceMode>("manual");
+
+  const [selectedPlace, setSelectedPlace] =
+    useState<PlaceSearchResult | null>(null);
+
+  const [savedPlace, setSavedPlace] =
+    useState<PlaceResponse | null>(null);
+
+  const [loading, setLoading] =
+    useState(false);
+
+  const [error, setError] =
+    useState("");
+
+  const [submitStatus, setSubmitStatus] =
+    useState("");
 
   const submitting = useRef(false);
+
+  function handlePlaceModeChange(
+    mode: PlaceMode,
+  ) {
+    if (loading || submitting.current) {
+      return;
+    }
+
+    setPlaceMode(mode);
+    setError("");
+  }
+
+  function handleSelectPlace(
+    result: PlaceSearchResult,
+  ) {
+    if (loading || submitting.current) {
+      return;
+    }
+
+    setSelectedPlace(result);
+    setSavedPlace(null);
+    setError("");
+  }
+
+  function handleRemovePlace() {
+    if (loading || submitting.current) {
+      return;
+    }
+
+    setSelectedPlace(null);
+    setSavedPlace(null);
+    setError("");
+  }
 
   async function handleSubmit(
     event: FormEvent<HTMLFormElement>,
@@ -56,12 +121,14 @@ export default function ScheduleCreateForm({
 
     setError("");
 
-    if (!title.trim()) {
+    const normalizedTitle = title.trim();
+
+    if (!normalizedTitle) {
       setError("일정 제목을 입력해 주세요.");
       return;
     }
 
-    if (title.trim().length > 200) {
+    if (normalizedTitle.length > 200) {
       setError("제목은 200자 이하여야 합니다.");
       return;
     }
@@ -77,7 +144,10 @@ export default function ScheduleCreateForm({
       return;
     }
 
-    if (place.trim().length > 200) {
+    if (
+      placeMode === "manual" &&
+      place.trim().length > 200
+    ) {
       setError("장소는 200자 이하여야 합니다.");
       return;
     }
@@ -86,53 +156,125 @@ export default function ScheduleCreateForm({
       setError("메모는 500자 이하여야 합니다.");
       return;
     }
+
+    if (
+      placeMode === "search" &&
+      !selectedPlace
+    ) {
+      setError(
+        "검색 결과에서 장소를 선택해 주세요.",
+      );
+      return;
+    }
+
+    if (
+      placeMode === "search" &&
+      selectedPlace &&
+      (
+        !selectedPlace.name.trim() ||
+        selectedPlace.name.trim().length > 200
+      )
+    ) {
+      setError(
+        "선택한 장소 이름이 유효하지 않습니다.",
+      );
+      return;
+    }
+
+    const normalizedStartTime =
+      startTime ? `${startTime}:00` : null;
+
+    const normalizedEndTime =
+      endTime ? `${endTime}:00` : null;
+
     const conflict = findScheduleConflict(
-    schedules,
-    startTime ? `${startTime}:00` : null,
-    endTime ? `${endTime}:00` : null,
+      schedules,
+      normalizedStartTime,
+      normalizedEndTime,
     );
 
     if (conflict) {
-    setError(
+      setError(
         `"${conflict.title}" 일정과 시간이 겹칩니다.`,
-    );
-
-    return;
+      );
+      return;
     }
-    const data: ScheduleCreateRequest = {
-      title: title.trim(),
-      start_time: startTime
-        ? `${startTime}:00`
-        : null,
-      end_time: endTime
-        ? `${endTime}:00`
-        : null,
-      place: place.trim() || null,
-      place_id: null,
-      memo: memo.trim() || null,
-      order_index: nextOrderIndex,
-    };
 
     submitting.current = true;
     setLoading(true);
 
+    let placeName: string | null = null;
+    let placeId: number | null = null;
+
+    let stage: "place" | "schedule" =
+      "schedule";
+
     try {
-      await createSchedule(tripDayId, data);
+      if (
+        placeMode === "search" &&
+        selectedPlace
+      ) {
+        stage = "place";
+
+        setSubmitStatus(
+          "선택한 장소를 저장하고 있습니다...",
+        );
+
+        const storedPlace =
+          savedPlace ??
+          (await createPlace(selectedPlace));
+
+        setSavedPlace(storedPlace);
+
+        placeName = storedPlace.name;
+        placeId = storedPlace.id;
+      } else {
+        placeName = place.trim() || null;
+      }
+
+      stage = "schedule";
+
+      setSubmitStatus(
+        "일정을 저장하고 있습니다...",
+      );
+
+      const data: ScheduleCreateRequest = {
+        title: normalizedTitle,
+        start_time: normalizedStartTime,
+        end_time: normalizedEndTime,
+        place: placeName,
+        place_id: placeId,
+        memo: memo.trim() || null,
+        order_index: nextOrderIndex,
+      };
+
+      await createSchedule(
+        tripDayId,
+        data,
+      );
 
       onCreated();
     } catch (err) {
       if (err instanceof ApiError) {
+        const message =
+          getScheduleErrorMessage(err.message);
+
         setError(
-            getScheduleErrorMessage(err.message),
+          stage === "place"
+            ? `장소 저장 실패: ${message}`
+            : message,
         );
       } else {
         setError(
-          "일정 생성 결과를 확인하지 못했습니다. 다시 제출하기 전에 최신 일정을 확인해 주세요.",
+          stage === "place"
+            ? "장소 저장 결과를 확인하지 못했습니다. 다시 시도하기 전에 저장 상태를 확인해 주세요."
+            : "일정 생성 결과를 확인하지 못했습니다. 다시 제출하기 전에 최신 일정을 확인해 주세요.",
         );
       }
     } finally {
       submitting.current = false;
       setLoading(false);
+      setSubmitStatus("");
     }
   }
 
@@ -211,26 +353,93 @@ export default function ScheduleCreateForm({
           </div>
         </div>
 
-        <div>
-          <label
-            htmlFor={`${formId}-place`}
-            className="mb-2 block text-sm font-medium text-slate-700"
-          >
-            장소
-          </label>
+        <div className="space-y-3">
+          <p className="text-sm font-medium text-slate-700">
+            장소 입력 방식
+          </p>
 
-          <input
-            id={`${formId}-place`}
-            type="text"
-            value={place}
-            onChange={(event) =>
-              setPlace(event.target.value)
-            }
-            placeholder="예: 도톤보리"
-            maxLength={200}
-            disabled={loading}
-            className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 outline-none focus:border-blue-500"
-          />
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              aria-pressed={placeMode === "manual"}
+              disabled={loading}
+              onClick={() =>
+                handlePlaceModeChange("manual")
+              }
+              className={`rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50 ${
+                placeMode === "manual"
+                  ? "bg-blue-600 text-white"
+                  : "border border-slate-300 bg-white text-slate-600"
+              }`}
+            >
+              직접 입력
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={placeMode === "search"}
+              disabled={loading}
+              onClick={() =>
+                handlePlaceModeChange("search")
+              }
+              className={`rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50 ${
+                placeMode === "search"
+                  ? "bg-blue-600 text-white"
+                  : "border border-slate-300 bg-white text-slate-600"
+              }`}
+            >
+              장소 검색
+            </button>
+          </div>
+
+          {placeMode === "manual" ? (
+            <div>
+              <label
+                htmlFor={`${formId}-place`}
+                className="mb-2 block text-sm font-medium text-slate-700"
+              >
+                장소
+              </label>
+
+              <input
+                id={`${formId}-place`}
+                type="text"
+                value={place}
+                onChange={(event) =>
+                  setPlace(event.target.value)
+                }
+                placeholder="예: 도톤보리"
+                maxLength={200}
+                disabled={loading}
+                className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 outline-none focus:border-blue-500"
+              />
+
+              <p className="mt-2 text-xs text-slate-500">
+                장소 이름만 직접 저장합니다.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {selectedPlace ? (
+                <SelectedPlaceCard
+                  place={selectedPlace}
+                  disabled={loading}
+                  onRemove={handleRemovePlace}
+                />
+              ) : (
+                <PlaceSearch
+                  tripId={tripId}
+                  disabled={loading}
+                  onSelect={handleSelectPlace}
+                />
+              )}
+
+              <p className="text-xs text-slate-500">
+                검색한 장소는 일정 추가 시
+                장소 정보와 함께 저장됩니다.
+              </p>
+            </div>
+          )}
         </div>
 
         <div>
@@ -259,6 +468,15 @@ export default function ScheduleCreateForm({
           </p>
         </div>
 
+        {submitStatus && (
+          <p
+            role="status"
+            className="rounded-lg bg-blue-100 p-3 text-sm text-blue-700"
+          >
+            {submitStatus}
+          </p>
+        )}
+
         {error && (
           <p
             role="alert"
@@ -284,7 +502,7 @@ export default function ScheduleCreateForm({
             className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {loading
-              ? "추가 중..."
+              ? "저장 중..."
               : "일정 추가"}
           </button>
         </div>

@@ -1,3 +1,5 @@
+import type { PlaceResponse } from "@/types/place";
+
 export interface ScheduleCreateRequest {
   title: string;
   start_time?: string | null;
@@ -19,7 +21,7 @@ export interface ScheduleResponse {
   end_time: string | null;
   place: string | null;
   place_id: number | null;
-  place_info: unknown;
+  place_info: PlaceResponse | null;
   memo: string | null;
   order_index: number;
   created_at: string;
