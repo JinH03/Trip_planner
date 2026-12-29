@@ -1,17 +1,13 @@
 import type { Metadata } from "next";
-import PagePlaceholder from "@/components/PagePlaceholder";
+
+import FavoriteList from "@/components/FavoriteList";
 
 export const metadata: Metadata = {
   title: "즐겨찾기",
+  description:
+    "저장한 여행 장소를 한곳에서 관리하세요.",
 };
 
 export default function FavoritesPage() {
-  return (
-    <PagePlaceholder
-      title="즐겨찾기"
-      description="저장한 여행 장소를 한곳에서 관리하세요."
-      icon="❤️"
-      developmentDay={43}
-    />
-  );
+  return <FavoriteList />;
 }

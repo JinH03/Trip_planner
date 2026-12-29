@@ -12719,3 +12719,364 @@ Day 42 — Place Search & Schedule Place Integration
 - 검색 결과에서 장소 선택
 - 일정과 장소 데이터 연결
 - 장소 상세 정보 표시
+
+## Day 42 — Place Search & Schedule Integration
+
+### 1. Overview
+
+Google Places API 기반 장소 검색 기능을 Next.js 프론트엔드에 연동하고, 검색 결과를 여행 일정과 연결하는 기능을 구현하였다.
+
+기존의 장소 이름 직접 입력 방식과 함께 실제 장소 데이터를 검색하고 선택할 수 있도록 개선하였다.
+
+### 2. Implemented Features
+
+- Google Places API 기반 장소 검색
+- 여행 목적지 좌표 기반 검색 결과 보정
+- 장소 검색 결과 카드
+- 검색 로딩 및 오류 처리
+- AbortController 기반 검색 요청 취소
+- 오래된 검색 응답 반영 방지
+- 장소 선택 및 선택 해제
+- 장소 직접 입력 및 검색 방식 지원
+- 일정 생성 시 장소 DB 저장
+- 일정 수정 시 기존 장소 ID 재사용
+- 장소 연결 변경 및 해제
+- 장소 주소, 카테고리 및 좌표 표시
+- Google Maps 외부 링크 연동
+- 기존 일정 시간 충돌 검증 유지
+
+### 3. API Integration
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | /places/search | 외부 장소 검색 |
+| POST | /places | 장소 DB 저장 |
+| POST | /trip-days/{trip_day_id}/schedules | 장소가 연결된 일정 생성 |
+| PUT | /trip-days/{trip_day_id}/schedules/{schedule_id} | 일정 및 장소 수정 |
+| GET | /trips/{trip_id}/detail | 최신 여행 및 장소 정보 조회 |
+
+### 4. Frontend Structure
+
+```text
+frontend/src/
+├── types/
+│   ├── place.ts
+│   └── schedule.ts
+├── lib/
+│   └── place.ts
+└── components/
+    ├── PlaceSearch.tsx
+    ├── PlaceSearchCard.tsx
+    ├── SelectedPlaceCard.tsx
+    ├── SchedulePlaceInfo.tsx
+    ├── ScheduleCreateForm.tsx
+    ├── ScheduleEditForm.tsx
+    └── TripDayCard.tsx
+```
+
+### 5. Place Search Architecture
+
+```text
+User
+  ↓
+PlaceSearch Component
+  ↓
+Place API Client
+  ↓
+FastAPI
+  ↓
+Redis Cache Lookup
+  ├── Cache Hit → Cached Results
+  └── Cache Miss
+        ↓
+      Google Places API
+        ↓
+      Redis Cache Storage
+        ↓
+      Search Results
+```
+
+기존 백엔드의 Redis 캐싱 기능을 활용하여 반복적인 외부 API 호출을 줄이는 구조를 유지하였다.
+
+장소 검색 결과의 캐시 만료 시간은 1,800초이다.
+
+### 6. Schedule Integration Flow
+
+```text
+Search Place
+  ↓
+Select Place
+  ↓
+React State
+  ↓
+Submit Schedule
+  ↓
+Validate Schedule
+  ↓
+POST /places
+  ↓
+Receive Internal Place ID
+  ↓
+POST or PUT Schedule
+  ↓
+Refetch Trip Detail
+  ↓
+Render Updated Schedule
+```
+
+장소 선택 즉시 DB에 저장하지 않고 일정 제출 시점에 저장하도록 설계하였다.
+
+이를 통해 사용자가 장소를 선택한 후 일정을 취소하는 경우 불필요한 장소 저장 요청을 줄일 수 있다.
+
+### 7. Place Input Strategy
+
+| Mode | place | place_id |
+|---|---|---|
+| Manual | 직접 입력한 장소 이름 | null |
+| Search | 검색한 장소 이름 | DB Place ID |
+
+직접 입력 방식과 검색 방식 모두 지원하며, 검색한 장소는 내부 Place ID를 통해 일정과 연결한다.
+
+### 8. Technical Decisions
+
+#### Sequential API Requests
+
+장소 저장 API의 응답으로 반환되는 내부 Place ID가 일정 저장 요청에 필요하므로 두 요청을 순차적으로 실행하였다.
+
+#### Place ID Reuse
+
+기존 장소가 연결된 일정에서 제목, 시간 또는 메모만 변경하는 경우 기존 장소 ID를 재사용하도록 구현하였다.
+
+#### Duplicate Place Handling
+
+기존 백엔드의 external_place_id 기반 장소 조회 기능을 활용하여 동일한 외부 장소의 반복 저장을 줄였다.
+
+#### Request Cancellation
+
+AbortController를 활용하여 검색 취소 및 컴포넌트 unmount 시 불필요한 응답 처리를 방지하였다.
+
+요청 식별자를 함께 사용하여 오래된 검색 응답이 최신 검색 결과를 덮어쓰지 않도록 구현하였다.
+
+#### Timeout Strategy
+
+외부 장소 API의 재시도 정책을 고려하여 장소 검색 요청에는 별도의 40초 Timeout을 적용하였다.
+
+#### Component Separation
+
+검색, 검색 결과 표시, 선택된 장소 표시, 저장된 장소 상세 표시의 책임을 각각의 컴포넌트로 분리하였다.
+
+#### Google Maps Integration
+
+별도의 지도 SDK를 추가하지 않고 장소 이름, 좌표 및 외부 장소 ID를 활용하여 Google Maps URL을 생성하였다.
+
+### 9. Troubleshooting
+
+#### TS2741 — Missing Required Property
+
+문제:
+
+ScheduleCreateForm에 필수 tripId Props를 추가한 후 부모 컴포넌트에서 해당 값을 전달하지 않아 TypeScript 오류가 발생하였다.
+
+원인:
+
+부모 컴포넌트와 자식 컴포넌트의 Props 인터페이스 불일치.
+
+해결:
+
+```tsx
+<ScheduleCreateForm
+  tripId={day.trip_id}
+  tripDayId={day.id}
+  nextOrderIndex={nextOrderIndex}
+  schedules={day.schedules}
+  onCreated={handleCreated}
+  onCancel={handleCancelCreate}
+/>
+```
+
+여행 ID와 여행 날짜 ID의 역할을 구분하여 전달하도록 수정하였다.
+
+#### Nested Form Prevention
+
+일정 생성 및 수정 form 내부에서 장소 검색 컴포넌트를 사용하므로 중첩 form 구조를 방지하였다.
+
+검색 버튼에 type="button"을 적용하고 Enter 키 입력을 별도로 처리하였다.
+
+#### Partial Failure Handling
+
+장소 저장 성공 후 일정 저장에 실패할 경우 이미 반환된 Place ID를 React State에 유지하여 재시도 시 활용하도록 구현하였다.
+
+### 10. Validation & Testing
+
+검증 대상:
+
+- 장소 검색 및 검색 결과 표시
+- 검색 요청 취소
+- 장소 선택 및 선택 해제
+- 장소 저장 및 일정 연결
+- 동일 장소 ID 재사용
+- 기존 장소 유지 및 변경
+- 장소 연결 해제
+- 시간 충돌 검증
+- Redis 캐시 키 및 TTL 확인
+- Google Maps 링크
+- 기존 일정 관리 기능 회귀 테스트
+
+정적 검사 및 Production Build 명령어:
+
+```bash
+npm run lint
+npx next typegen
+npx tsc --noEmit
+npm run build
+```
+
+### 11. Security & Limitations
+
+- Google Places API Key는 백엔드 환경변수로 관리한다.
+- 장소 저장 API의 서버 측 인증 정책은 추가 개선이 필요하다.
+- 장소 저장과 일정 저장은 별도의 API 요청이므로 단일 트랜잭션으로 처리되지 않는다.
+- 동시 요청에 대한 장소 중복 저장 방지는 추가 검증이 필요하다.
+- 검색 요청 취소가 백엔드 및 외부 API 요청의 실행 중단까지 보장하지는 않는다.
+- 외부 장소 데이터의 저장 및 캐싱 정책은 Google Maps Platform 이용약관에 맞게 추가 검토해야 한다.
+- 실제 지도 렌더링은 향후 지도 기능에서 구현할 예정이다.
+
+### 12. Next Step
+
+Day 43 — Favorite Place Management
+
+- 즐겨찾기 API 연동
+- 장소 즐겨찾기 추가 및 삭제
+- 사용자별 즐겨찾기 목록
+- 즐겨찾기 장소의 일정 재사용
+- 즐겨찾기 페이지 UI 개선
+
+
+## Day 43 — 즐겨찾기 관리 및 장소 재사용
+
+### 개발 목표
+
+- 사용자별 즐겨찾기 장소 관리 기능 구현
+- React Context 기반 즐겨찾기 전역 상태 관리
+- 장소 검색 결과와 일정 카드의 즐겨찾기 상태 동기화
+- 기존 장소 데이터 재사용을 통한 불필요한 API 호출 감소
+
+### 구현 기능
+
+#### 1. Favorite API Client
+
+- FavoriteCreateRequest, FavoriteResponse 타입 정의
+- 즐겨찾기 조회, 추가, 삭제 API 연동
+- JWT Bearer Token 기반 인증 요청
+- HTTP 상태 코드에 따른 오류 처리
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | /favorites | 사용자 즐겨찾기 목록 조회 |
+| POST | /favorites | 즐겨찾기 추가 |
+| DELETE | /favorites/{place_id} | 즐겨찾기 삭제 |
+
+#### 2. FavoriteContext
+
+- React Context를 활용한 전역 즐겨찾기 상태 관리
+- AuthContext와 연동한 사용자별 상태 초기화
+- 로그인 이후 즐겨찾기 목록 조회
+- 서버 요청 성공 이후 클라이언트 상태 업데이트
+- 사용자 변경 시 기존 즐겨찾기 상태 초기화
+- useRef 기반 중복 요청 방지
+- 인증 상태 변경 시 이전 요청 결과 반영 방지
+
+#### 3. FavoriteButton
+
+- 재사용 가능한 즐겨찾기 토글 컴포넌트 구현
+- 장소 검색 결과 및 일정 장소 카드 연동
+- 즐겨찾기 여부에 따른 하트 UI 변경
+- 요청 처리 중 버튼 비활성화
+- aria-pressed를 활용한 접근성 개선
+- 오류 발생 시 서버 상태 재조회 지원
+
+#### 4. 즐겨찾기 관리 페이지
+
+- 반응형 장소 카드 UI
+- 장소 이름, 주소, 카테고리, 좌표 표시
+- 클라이언트 기반 검색 필터
+- 즐겨찾기 삭제 및 목록 자동 업데이트
+- 로딩, 오류, 빈 목록 UI
+- Google Maps 외부 링크 제공
+- ProtectedRoute 기반 인증 사용자 접근 제한
+
+#### 5. 즐겨찾기 장소 일정 재사용
+
+일정 생성 및 수정 화면에서 세 가지 장소 입력 방식을 지원한다.
+
+- 직접 입력
+- Google Places 검색
+- 즐겨찾기 장소 선택
+
+FavoritePlacePicker를 구현하여 기존에 저장된 PlaceResponse와 내부 Place ID를 일정에 재사용한다.
+
+이미 저장된 장소를 선택하면 Google Places 검색 및 장소 저장 API를 다시 호출하지 않고 일정에 연결할 수 있다.
+
+### 데이터 흐름
+
+```text
+AuthContext
+    └── FavoriteProvider
+            ├── FavoriteButton
+            ├── FavoriteList
+            └── FavoritePlacePicker
+                    ├── ScheduleCreateForm
+                    └── ScheduleEditForm
+```
+
+### API 호출 최적화
+
+| 요청 | 일반 장소 검색 | 즐겨찾기 재사용 |
+|---|---:|---:|
+| 장소 검색 | 1 | 0 |
+| 장소 저장 | 1 | 0 |
+| 일정 생성 또는 수정 | 1 | 1 |
+| 여행 상세 재조회 | 1 | 1 |
+| 합계 | 4 | 2 |
+
+즐겨찾기 목록이 이미 로드되어 있고 일반 장소 검색을 한 번 수행하는 경우를 기준으로, 일정 생성 및 수정 흐름의 API 호출 횟수를 4회에서 2회로 줄일 수 있도록 설계하였다.
+
+### 기술적 문제 해결
+
+#### 컴포넌트 간 상태 불일치
+
+장소 검색 결과, 일정 카드, 즐겨찾기 페이지에서 각각 독립적으로 상태를 관리하면 동일 장소의 즐겨찾기 여부가 달라질 수 있다.
+
+FavoriteContext를 공통 상태 저장소로 사용하여 동일한 장소를 참조하는 컴포넌트들이 일관된 상태를 표시하도록 구현하였다.
+
+#### 중복 요청 및 네트워크 오류
+
+- useRef Lock을 활용한 중복 쓰기 요청 방지
+- 서버 성공 응답 이후 상태를 변경하는 방식 적용
+- 네트워크 오류 발생 시 목록 재조회를 통한 상태 복구
+- 백엔드 중복 즐겨찾기 검사 및 HTTP 409 처리
+
+#### 장소 데이터 중복 저장
+
+즐겨찾기에 저장된 내부 Place ID를 재사용하여 불필요한 장소 저장 요청을 제거하였다.
+
+### 검증 항목
+
+- 즐겨찾기 추가, 조회, 삭제
+- 사용자별 즐겨찾기 데이터 격리
+- 새로고침 이후 서버 데이터 복원
+- 컴포넌트 간 즐겨찾기 상태 동기화
+- 즐겨찾기 장소를 활용한 일정 생성 및 수정
+- 즐겨찾기 삭제 이후 기존 일정 유지
+- 인증 오류 및 네트워크 오류 처리
+- ESLint, TypeScript, Next.js Production Build
+
+### 기술적 한계 및 개선 방향
+
+- 장소 저장과 즐겨찾기 추가를 단일 트랜잭션으로 처리하는 API 검토
+- 브라우저 탭 간 즐겨찾기 상태 동기화
+- 즐겨찾기 목록 페이지네이션
+- 장소 저장 API의 서버 측 인증 강화
+- 데이터베이스 동시성 제약조건 검증
+- Google Maps URL 생성 로직 공통화
+- 자동화된 프론트엔드 통합 테스트 도입

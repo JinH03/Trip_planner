@@ -380,6 +380,7 @@ export default function TripDayCard({
 
                     <SchedulePlaceInfo
                       schedule={schedule}
+                      disabled={isBusy}
                     />
 
                     {schedule.memo && (

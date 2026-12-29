@@ -1,13 +1,17 @@
+import FavoriteButton from "@/components/FavoriteButton";
+
 import type {
   ScheduleResponse,
 } from "@/types/schedule";
 
 interface SchedulePlaceInfoProps {
   schedule: ScheduleResponse;
+  disabled?: boolean;
 }
 
 export default function SchedulePlaceInfo({
   schedule,
+  disabled = false,
 }: SchedulePlaceInfoProps) {
   const place = schedule.place_info;
 
@@ -98,6 +102,11 @@ export default function SchedulePlaceInfo({
             Google Maps에서 보기 ↗
           </a>
         </div>
+
+        <FavoriteButton
+          place={place}
+          disabled={disabled}
+        />
       </div>
     </section>
   );

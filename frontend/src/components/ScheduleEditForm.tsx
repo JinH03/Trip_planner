@@ -10,6 +10,7 @@ import type { FormEvent } from "react";
 
 import PlaceSearch from "@/components/PlaceSearch";
 import SelectedPlaceCard from "@/components/SelectedPlaceCard";
+import FavoritePlacePicker from "@/components/FavoritePlacePicker";
 
 import { updateSchedule } from "@/lib/schedule";
 import { createPlace } from "@/lib/place";
@@ -38,13 +39,25 @@ interface ScheduleEditFormProps {
   onCancel: () => void;
 }
 
-type PlaceMode = "manual" | "search";
+type PlaceMode =
+  | "manual"
+  | "search"
+  | "favorite";
 
-function timeToSeconds(value: string): number {
-  const [hours, minutes, seconds = 0] =
-    value.split(":").map(Number);
+function timeToSeconds(
+  value: string,
+): number {
+  const [
+    hours = 0,
+    minutes = 0,
+    seconds = 0,
+  ] = value.split(":").map(Number);
 
-  return hours * 3600 + minutes * 60 + seconds;
+  return (
+    hours * 3600 +
+    minutes * 60 +
+    seconds
+  );
 }
 
 export default function ScheduleEditForm({
@@ -63,7 +76,10 @@ export default function ScheduleEditForm({
     schedule.end_time?.slice(0, 5) ?? "";
 
   const initialPlaceMode: PlaceMode =
-    schedule.place_info ? "search" : "manual";
+    schedule.place_info ||
+    schedule.place_id !== null
+      ? "search"
+      : "manual";
 
   const [title, setTitle] =
     useState(schedule.title);
@@ -105,14 +121,14 @@ export default function ScheduleEditForm({
   const submitting = useRef(false);
 
   const hasPlaceChanges =
-    placeMode !== initialPlaceMode ||
-    (
-      placeMode === "manual"
-        ? place.trim() !==
+    placeMode === "manual"
+      ? place.trim() !==
           (schedule.place ?? "") ||
-          schedule.place_id !== null
-        : selectedPlace !== schedule.place_info
-    );
+        schedule.place_id !== null
+      : savedPlace !== null
+        ? savedPlace.id !== schedule.place_id
+        : selectedPlace !== schedule.place_info ||
+          placeMode !== initialPlaceMode;
 
   const hasChanges =
     title.trim() !== schedule.title ||
@@ -124,11 +140,16 @@ export default function ScheduleEditForm({
   function handlePlaceModeChange(
     mode: PlaceMode,
   ) {
-    if (submitting.current) {
+    if (
+      submitting.current ||
+      mode === placeMode
+    ) {
       return;
     }
 
     setPlaceMode(mode);
+    setSelectedPlace(null);
+    setSavedPlace(null);
     setError("");
   }
 
@@ -141,6 +162,18 @@ export default function ScheduleEditForm({
 
     setSelectedPlace(result);
     setSavedPlace(null);
+    setError("");
+  }
+
+  function handleSelectFavorite(
+    favoritePlace: PlaceResponse,
+  ) {
+    if (submitting.current) {
+      return;
+    }
+
+    setSelectedPlace(favoritePlace);
+    setSavedPlace(favoritePlace);
     setError("");
   }
 
@@ -168,17 +201,28 @@ export default function ScheduleEditForm({
 
     setError("");
 
-    const normalizedTitle = title.trim();
+    const trimmedTitle = title.trim();
+    const trimmedPlace = place.trim();
+    const trimmedMemo = memo.trim();
 
-    if (!normalizedTitle) {
-      setError("일정 제목을 입력해 주세요.");
+    // 1. 일정 제목 검증
+
+    if (!trimmedTitle) {
+      setError(
+        "일정 제목을 입력해 주세요.",
+      );
       return;
     }
 
-    if (normalizedTitle.length > 200) {
-      setError("제목은 200자 이하여야 합니다.");
+    if (trimmedTitle.length > 200) {
+      setError(
+        "일정 제목은 200자 이하로 입력해 주세요.",
+      );
       return;
     }
+
+    // 2. 시간 데이터 정규화
+    // 변경하지 않은 시간은 기존 초 단위까지 유지
 
     const nextStartTime =
       startTime === initialStartTime
@@ -194,6 +238,8 @@ export default function ScheduleEditForm({
           ? `${endTime}:00`
           : null;
 
+    // 3. 시작 및 종료 시간 검증
+
     if (
       nextStartTime &&
       nextEndTime &&
@@ -206,75 +252,103 @@ export default function ScheduleEditForm({
       return;
     }
 
+    // 4. 직접 입력 장소 검증
+
     if (
       placeMode === "manual" &&
-      place.trim().length > 200
-    ) {
-      setError("장소는 200자 이하여야 합니다.");
-      return;
-    }
-
-    if (memo.trim().length > 500) {
-      setError("메모는 500자 이하여야 합니다.");
-      return;
-    }
-
-    if (
-      placeMode === "search" &&
-      !selectedPlace
+      trimmedPlace.length > 200
     ) {
       setError(
-        "검색 결과에서 장소를 선택해 주세요.",
+        "장소 이름은 200자 이하로 입력해 주세요.",
       );
       return;
     }
 
-    if (
-      placeMode === "search" &&
-      selectedPlace &&
-      (
-        !selectedPlace.name.trim() ||
-        selectedPlace.name.trim().length > 200
-      )
-    ) {
+    // 5. 검색 및 즐겨찾기 장소 검증
+
+    if (placeMode !== "manual") {
+      if (!selectedPlace) {
+        setError(
+          "장소를 선택해 주세요.",
+        );
+        return;
+      }
+
+      const selectedName =
+        selectedPlace.name.trim();
+
+      if (
+        !selectedName ||
+        selectedName.length > 200
+      ) {
+        setError(
+          "유효한 장소 이름을 선택해 주세요.",
+        );
+        return;
+      }
+
+      if (
+        placeMode === "favorite" &&
+        !savedPlace
+      ) {
+        setError(
+          "즐겨찾기 장소를 다시 선택해 주세요.",
+        );
+        return;
+      }
+    }
+
+    // 6. 메모 길이 검증
+
+    if (trimmedMemo.length > 500) {
       setError(
-        "선택한 장소 이름이 유효하지 않습니다.",
+        "메모는 500자 이하로 입력해 주세요.",
       );
       return;
     }
 
-    const conflict = findScheduleConflict(
-      schedules,
-      nextStartTime,
-      nextEndTime,
-      schedule.id,
-    );
+    // 7. 기존 일정과 시간 충돌 검사
+    // 현재 수정 중인 일정은 검사 대상에서 제외
 
-    if (conflict) {
+    const conflictingSchedule =
+      findScheduleConflict(
+        schedules,
+        nextStartTime,
+        nextEndTime,
+        schedule.id,
+      );
+
+    if (conflictingSchedule) {
       setError(
-        `"${conflict.title}" 일정과 시간이 겹칩니다.`,
+        `"${conflictingSchedule.title}" 일정과 시간이 겹칩니다.`,
       );
       return;
     }
+
+    // 8. 중복 제출 방지
 
     submitting.current = true;
     setLoading(true);
-
-    let placeName: string | null = null;
-    let placeId: number | null = null;
 
     let stage: "place" | "schedule" =
       "schedule";
 
     try {
+      let placeName: string | null = null;
+      let placeId: number | null = null;
+
+      // 9. 장소 저장 및 기존 ID 재사용
+
       if (
-        placeMode === "search" &&
+        placeMode !== "manual" &&
         selectedPlace
       ) {
         stage = "place";
 
         setSubmitStatus(
-          "장소 정보를 확인하고 있습니다...",
+          savedPlace
+            ? "기존 장소 정보를 확인하고 있습니다."
+            : "장소 정보를 저장하고 있습니다.",
         );
 
         const storedPlace =
@@ -286,31 +360,37 @@ export default function ScheduleEditForm({
         placeName = storedPlace.name;
         placeId = storedPlace.id;
       } else {
-        placeName = place.trim() || null;
+        placeName = trimmedPlace || null;
         placeId = null;
       }
+
+      // 10. 일정 수정 요청 데이터 생성
 
       stage = "schedule";
 
       setSubmitStatus(
-        "일정을 수정하고 있습니다...",
+        "일정을 수정하고 있습니다.",
       );
 
       const data: ScheduleUpdateRequest = {
-        title: normalizedTitle,
+        title: trimmedTitle,
         start_time: nextStartTime,
         end_time: nextEndTime,
         place: placeName,
         place_id: placeId,
-        memo: memo.trim() || null,
+        memo: trimmedMemo || null,
         order_index: schedule.order_index,
       };
+
+      // 11. 일정 수정 API 호출
 
       await updateSchedule(
         schedule.trip_day_id,
         schedule.id,
         data,
       );
+
+      // 12. 부모 컴포넌트에 수정 완료 전달
 
       onUpdated();
     } catch (err) {
@@ -320,13 +400,13 @@ export default function ScheduleEditForm({
 
         setError(
           stage === "place"
-            ? `장소 저장 실패: ${message}`
+            ? `장소 처리 실패: ${message}`
             : message,
         );
       } else {
         setError(
           stage === "place"
-            ? "장소 저장 결과를 확인하지 못했습니다. 다시 시도하기 전에 저장 상태를 확인해 주세요."
+            ? "장소 저장 결과를 확인하지 못했습니다. 다시 시도해 주세요."
             : "일정 수정 결과를 확인하지 못했습니다. 최신 일정을 확인해 주세요.",
         );
       }
@@ -338,237 +418,289 @@ export default function ScheduleEditForm({
   }
 
   return (
-    <section className="rounded-xl border border-blue-200 bg-blue-50 p-5">
-      <h4 className="mb-5 font-bold text-slate-900">
-        일정 수정
-      </h4>
+    <form
+      onSubmit={handleSubmit}
+      aria-busy={loading}
+      className="space-y-5 rounded-xl border border-blue-200 bg-blue-50/30 p-5"
+    >
+      {/* Header */}
 
-      <form
-        onSubmit={handleSubmit}
-        className="space-y-4"
-      >
+      <div>
+        <h4 className="text-lg font-bold text-slate-900">
+          일정 수정
+        </h4>
+
+        <p className="mt-1 text-sm text-slate-500">
+          일정 정보와 연결된 장소를 수정하세요.
+        </p>
+      </div>
+
+      {/* 일정 제목 */}
+
+      <div>
+        <label
+          htmlFor={`${formId}-title`}
+          className="mb-2 block text-sm font-semibold text-slate-700"
+        >
+          일정 제목 *
+        </label>
+
+        <input
+          id={`${formId}-title`}
+          type="text"
+          value={title}
+          onChange={(event) =>
+            setTitle(event.target.value)
+          }
+          required
+          maxLength={200}
+          disabled={loading}
+          placeholder="일정 제목을 입력하세요."
+          className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-100"
+        />
+      </div>
+
+      {/* 시작 및 종료 시간 */}
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <div>
           <label
-            htmlFor={`${formId}-title`}
-            className="mb-2 block text-sm font-medium text-slate-700"
+            htmlFor={`${formId}-start-time`}
+            className="mb-2 block text-sm font-semibold text-slate-700"
           >
-            일정 제목 *
+            시작 시간
           </label>
 
           <input
-            id={`${formId}-title`}
-            type="text"
-            value={title}
+            id={`${formId}-start-time`}
+            type="time"
+            value={startTime}
             onChange={(event) =>
-              setTitle(event.target.value)
+              setStartTime(event.target.value)
             }
-            maxLength={200}
-            required
             disabled={loading}
-            className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 outline-none focus:border-blue-500"
+            className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 text-sm outline-none focus:border-blue-500 disabled:bg-slate-100"
           />
-        </div>
-
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div>
-            <label
-              htmlFor={`${formId}-start`}
-              className="mb-2 block text-sm font-medium text-slate-700"
-            >
-              시작 시간
-            </label>
-
-            <input
-              id={`${formId}-start`}
-              type="time"
-              value={startTime}
-              onChange={(event) =>
-                setStartTime(event.target.value)
-              }
-              disabled={loading}
-              className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3"
-            />
-          </div>
-
-          <div>
-            <label
-              htmlFor={`${formId}-end`}
-              className="mb-2 block text-sm font-medium text-slate-700"
-            >
-              종료 시간
-            </label>
-
-            <input
-              id={`${formId}-end`}
-              type="time"
-              value={endTime}
-              onChange={(event) =>
-                setEndTime(event.target.value)
-              }
-              disabled={loading}
-              className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3"
-            />
-          </div>
-        </div>
-
-        <div className="space-y-3">
-          <p className="text-sm font-medium text-slate-700">
-            장소 입력 방식
-          </p>
-
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              aria-pressed={placeMode === "manual"}
-              disabled={loading}
-              onClick={() =>
-                handlePlaceModeChange("manual")
-              }
-              className={`rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50 ${
-                placeMode === "manual"
-                  ? "bg-blue-600 text-white"
-                  : "border border-slate-300 bg-white text-slate-600"
-              }`}
-            >
-              직접 입력
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={placeMode === "search"}
-              disabled={loading}
-              onClick={() =>
-                handlePlaceModeChange("search")
-              }
-              className={`rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50 ${
-                placeMode === "search"
-                  ? "bg-blue-600 text-white"
-                  : "border border-slate-300 bg-white text-slate-600"
-              }`}
-            >
-              장소 검색
-            </button>
-          </div>
-
-          {placeMode === "manual" ? (
-            <div>
-              <label
-                htmlFor={`${formId}-place`}
-                className="mb-2 block text-sm font-medium text-slate-700"
-              >
-                장소
-              </label>
-
-              <input
-                id={`${formId}-place`}
-                type="text"
-                value={place}
-                onChange={(event) =>
-                  setPlace(event.target.value)
-                }
-                maxLength={200}
-                disabled={loading}
-                placeholder="장소 이름 직접 입력"
-                className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 outline-none focus:border-blue-500"
-              />
-
-              <p className="mt-2 text-xs text-slate-500">
-                직접 입력 방식으로 저장하면
-                기존 장소 연결이 해제됩니다.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {selectedPlace ? (
-                <SelectedPlaceCard
-                  place={selectedPlace}
-                  disabled={loading}
-                  onRemove={handleRemovePlace}
-                />
-              ) : (
-                <PlaceSearch
-                  tripId={tripId}
-                  disabled={loading}
-                  onSelect={handleSelectPlace}
-                />
-              )}
-
-              <p className="text-xs text-slate-500">
-                다른 장소로 변경하려면
-                기존 장소를 선택 해제해 주세요.
-              </p>
-            </div>
-          )}
         </div>
 
         <div>
           <label
-            htmlFor={`${formId}-memo`}
-            className="mb-2 block text-sm font-medium text-slate-700"
+            htmlFor={`${formId}-end-time`}
+            className="mb-2 block text-sm font-semibold text-slate-700"
           >
-            메모
+            종료 시간
           </label>
 
-          <textarea
-            id={`${formId}-memo`}
-            value={memo}
+          <input
+            id={`${formId}-end-time`}
+            type="time"
+            value={endTime}
             onChange={(event) =>
-              setMemo(event.target.value)
+              setEndTime(event.target.value)
             }
-            maxLength={500}
-            rows={3}
             disabled={loading}
-            className="w-full resize-y rounded-lg border border-slate-300 bg-white px-4 py-3 outline-none focus:border-blue-500"
+            className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 text-sm outline-none focus:border-blue-500 disabled:bg-slate-100"
+          />
+        </div>
+      </div>
+
+      {/* 장소 입력 방식 */}
+
+      <div>
+        <p className="mb-2 text-sm font-semibold text-slate-700">
+          장소 입력 방식
+        </p>
+
+        <div className="mb-3 grid grid-cols-3 gap-2">
+          {(
+            [
+              {
+                value: "manual",
+                label: "직접 입력",
+              },
+              {
+                value: "search",
+                label: "장소 검색",
+              },
+              {
+                value: "favorite",
+                label: "즐겨찾기",
+              },
+            ] as const
+          ).map(({ value, label }) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={placeMode === value}
+              onClick={() =>
+                handlePlaceModeChange(value)
+              }
+              disabled={loading}
+              className={`rounded-lg border px-3 py-2.5 text-sm font-semibold transition-colors disabled:opacity-50 ${
+                placeMode === value
+                  ? "border-blue-600 bg-blue-50 text-blue-700"
+                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {/* 기존 장소 연결 해제 안내 */}
+
+        {placeMode === "manual" &&
+          schedule.place_id !== null && (
+            <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-700">
+              직접 입력 방식으로 저장하면 기존
+              장소 데이터와의 연결이 해제됩니다.
+              장소 자체나 즐겨찾기가 삭제되는
+              것은 아닙니다.
+            </p>
+          )}
+
+        {/* 장소 정보 누락 안내 */}
+
+        {placeMode !== "manual" &&
+          schedule.place_id !== null &&
+          !schedule.place_info &&
+          !selectedPlace && (
+            <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-700">
+              기존 장소의 상세 정보를 확인할 수
+              없습니다. 장소를 다시 선택하거나
+              직접 입력 방식으로 변경해 주세요.
+            </p>
+          )}
+
+        {/* 직접 입력 */}
+
+        {placeMode === "manual" ? (
+          <input
+            type="text"
+            aria-label="장소 이름"
+            value={place}
+            onChange={(event) =>
+              setPlace(event.target.value)
+            }
+            maxLength={200}
+            disabled={loading}
+            placeholder="장소 이름을 입력하세요."
+            className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 text-sm outline-none focus:border-blue-500 disabled:bg-slate-100"
           />
 
-          <p className="mt-1 text-right text-xs text-slate-500">
-            {memo.length}/500
-          </p>
-        </div>
+        /* 선택된 장소 */
 
-        {!hasChanges && (
-          <p className="text-sm text-slate-500">
-            변경된 내용이 없습니다.
-          </p>
-        )}
-
-        {submitStatus && (
-          <p
-            role="status"
-            className="rounded-lg bg-blue-100 p-3 text-sm text-blue-700"
-          >
-            {submitStatus}
-          </p>
-        )}
-
-        {error && (
-          <p
-            role="alert"
-            className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-600"
-          >
-            {error}
-          </p>
-        )}
-
-        <div className="flex flex-wrap justify-end gap-3">
-          <button
-            type="button"
-            onClick={onCancel}
+        ) : selectedPlace ? (
+          <SelectedPlaceCard
+            place={selectedPlace}
             disabled={loading}
-            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-600 disabled:opacity-50"
-          >
-            취소
-          </button>
+            onRemove={handleRemovePlace}
+          />
 
-          <button
-            type="submit"
-            disabled={loading || !hasChanges}
-            className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {loading ? "저장 중..." : "수정 저장"}
-          </button>
+        /* Google Places 검색 */
+
+        ) : placeMode === "search" ? (
+          <PlaceSearch
+            tripId={tripId}
+            disabled={loading}
+            onSelect={handleSelectPlace}
+          />
+
+        /* 즐겨찾기 장소 선택 */
+
+        ) : (
+          <FavoritePlacePicker
+            disabled={loading}
+            onSelect={handleSelectFavorite}
+          />
+        )}
+      </div>
+
+      {/* 메모 */}
+
+      <div>
+        <label
+          htmlFor={`${formId}-memo`}
+          className="mb-2 block text-sm font-semibold text-slate-700"
+        >
+          메모
+        </label>
+
+        <textarea
+          id={`${formId}-memo`}
+          value={memo}
+          onChange={(event) =>
+            setMemo(event.target.value)
+          }
+          maxLength={500}
+          rows={4}
+          disabled={loading}
+          placeholder="일정에 대한 메모를 입력하세요."
+          className="w-full resize-y rounded-lg border border-slate-300 bg-white px-4 py-3 text-sm outline-none focus:border-blue-500 disabled:bg-slate-100"
+        />
+
+        <p className="mt-1 text-right text-xs text-slate-400">
+          {memo.length} / 500
+        </p>
+      </div>
+
+      {/* 저장 상태 */}
+
+      {submitStatus && (
+        <div
+          role="status"
+          className="flex items-center gap-3 rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-700"
+        >
+          <span
+            aria-hidden="true"
+            className="h-4 w-4 animate-spin rounded-full border-2 border-blue-600 border-t-transparent"
+          />
+
+          {submitStatus}
         </div>
-      </form>
-    </section>
+      )}
+
+      {/* 오류 메시지 */}
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-600"
+        >
+          {error}
+        </div>
+      )}
+
+      {/* 변경 사항 안내 */}
+
+      {!hasChanges && !loading && (
+        <p className="text-xs text-slate-500">
+          변경된 내용이 없습니다.
+        </p>
+      )}
+
+      {/* Action Buttons */}
+
+      <div className="flex justify-end gap-3 border-t border-slate-200 pt-4">
+        <button
+          type="button"
+          onClick={onCancel}
+          disabled={loading}
+          className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          취소
+        </button>
+
+        <button
+          type="submit"
+          disabled={loading || !hasChanges}
+          className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {loading
+            ? "수정 중..."
+            : "수정 완료"}
+        </button>
+      </div>
+    </form>
   );
 }
