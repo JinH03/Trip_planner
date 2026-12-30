@@ -13080,3 +13080,104 @@ FavoriteContext를 공통 상태 저장소로 사용하여 동일한 장소를 �
 - 데이터베이스 동시성 제약조건 검증
 - Google Maps URL 생성 로직 공통화
 - 자동화된 프론트엔드 통합 테스트 도입
+
+## Day 44 — 여행 일정 지도 시각화 및 외부 API 정책 대응
+
+### 구현 목표
+
+- 여행 일정의 장소 정보를 지도에 시각화
+- 날짜별 마커 필터링
+- 실제 일정 순서 기반 마커 번호 표시
+- 지도 중심 및 확대 범위 자동 조절
+- 외부 지도 API 오류 및 좌표 누락 대응
+
+### 기술 스택
+
+- Next.js
+- React
+- TypeScript
+- Google Maps JavaScript API
+- @vis.gl/react-google-maps
+
+### 주요 구현 기능
+
+- Google Maps 기반 지도 컴포넌트
+- 날짜별 마커 색상 구분
+- 수동 일정 순서 기반 마커 번호 계산
+- InfoWindow를 활용한 일정 상세 정보 표시
+- 전체 일정 및 날짜별 필터링
+- fitBounds 기반 지도 범위 자동 조절
+- 단일 좌표에 대한 중심 및 확대 수준 설정
+- 유효하지 않은 좌표 및 빈 지도 처리
+- API Key 누락 및 API 로딩 실패 대응
+- Dynamic Import를 활용한 SSR 비활성화
+- Feature Flag 기반 실제 여행 지도 활성화 제어
+
+### 데이터 처리 구조
+
+```text
+Trip Detail API
+    ↓
+TripDetail
+    ↓
+TripDetailMap
+    ↓
+Map Data Transformation
+    ↓
+TripMapSection
+    ↓
+TripMap
+    ↓
+Google Maps
+```
+
+기존 여행 상세 API의 장소 정보를 재사용하도록 설계하여 지도 전용 Backend API를 추가하지 않았다.
+
+### 기술적 의사결정
+
+초기에는 Leaflet과 OpenStreetMap을 활용하여 지도 기능을 구현하였다.
+
+이후 Google Places 콘텐츠의 지도 표시 제한을 검토하고 기존 장소 검색 서비스와의 정책 충돌을 방지하기 위해 Google Maps JavaScript API로 전환하였다.
+
+지도 데이터 타입, 필터링 로직, 일정 순서 계산 로직을 분리하여 지도 라이브러리 변경 시 기존 비즈니스 로직을 재사용할 수 있도록 설계하였다.
+
+### 환경 변수
+
+```dotenv
+NEXT_PUBLIC_GOOGLE_MAPS_API_KEY=
+NEXT_PUBLIC_TRIP_MAP_ENABLED=false
+```
+
+프론트엔드 지도 API Key와 Backend 장소 검색 API Key를 분리하고 웹사이트 및 API 사용 제한을 적용하도록 구성하였다.
+
+### 트러블슈팅
+
+| 문제 | 대응 |
+|---|---|
+| Leaflet SSR 환경 문제 | Dynamic Import 및 SSR 비활성화 |
+| Google Places 지도 표시 제한 | Google Maps 기반으로 전환 |
+| PowerShell scoped package 구문 오류 | 패키지 이름에 따옴표 적용 |
+| Google Maps 전역 타입 인식 오류 | @types/google.maps 및 타입 선언 파일 추가 |
+| ESLint peer dependency 충돌 | ESLint 9 호환 버전으로 조정 |
+| minimatch Moderate 취약점 | npm audit 및 audit fix를 통한 대응 |
+
+### 검증 명령어
+
+```bash
+npm run lint
+npx next typegen
+npx tsc --noEmit
+npm run build
+npm audit
+```
+
+### 현재 제한사항 및 향후 개선
+
+- Google Places 데이터 저장 및 갱신 정책 개선 필요
+- 정책 개선 전까지 실제 여행 지도 Feature Flag 비활성화
+- 동일 좌표 마커 겹침 처리
+- AdvancedMarker API 전환
+- 지도 API 사용량 및 비용 모니터링
+- 실제 이동 경로 및 예상 소요 시간 연동
+
+현재 지도 기능은 테스트 데이터 기반 검증을 지원하며, 실제 여행 데이터 연동 구조를 마련하였다. 운영 환경에서의 실제 데이터 표시는 저장 정책 개선 이후 활성화할 예정이다.

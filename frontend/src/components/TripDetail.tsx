@@ -1,5 +1,5 @@
 "use client";
-
+import TripDetailMap from "@/components/TripDetailMap";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
@@ -13,7 +13,9 @@ import { ApiError } from "@/lib/api";
 import type {
   TripDetailResponse,
 } from "@/types/trip";
-
+const TRIP_MAP_ENABLED =
+  process.env.NEXT_PUBLIC_TRIP_MAP_ENABLED ===
+  "true";
 interface TripDetailProps {
   tripId: number;
 }
@@ -324,7 +326,9 @@ export default function TripDetail({
               )}
             </article>
           )}
-
+          {TRIP_MAP_ENABLED && (
+            <TripDetailMap trip={trip} />
+          )}
           <section
             aria-busy={refreshing}
             className="mt-10"
