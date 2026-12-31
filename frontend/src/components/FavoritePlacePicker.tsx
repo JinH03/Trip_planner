@@ -2,13 +2,12 @@
 
 import { useId, useState } from "react";
 
-import {
-  useFavorites,
-} from "@/contexts/FavoriteContext";
+import LivePlaceInfo from "@/components/LivePlaceInfo";
 
-import type {
-  PlaceResponse,
-} from "@/types/place";
+import { useFavorites } from "@/contexts/FavoriteContext";
+import { useFavoriteSearch } from "@/hooks/useFavoriteSearch";
+
+import type { PlaceResponse } from "@/types/place";
 
 interface FavoritePlacePickerProps {
   disabled?: boolean;
@@ -31,20 +30,15 @@ export default function FavoritePlacePicker({
 
   const [query, setQuery] = useState("");
 
-  const normalizedQuery =
-    query.trim().toLowerCase();
-
-  const filteredFavorites =
-    favorites.filter(({ place }) =>
-      [
-        place.name,
-        place.address ?? "",
-        place.category ?? "",
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(normalizedQuery),
-    );
+  const {
+    filteredFavorites,
+    isSearching,
+    failedCount,
+    retry,
+  } = useFavoriteSearch(
+    favorites,
+    query,
+  );
 
   const isDisabled =
     disabled ||
@@ -54,6 +48,8 @@ export default function FavoritePlacePicker({
 
   return (
     <section className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+      {/* Header */}
+
       <div className="mb-4 flex items-center justify-between gap-3">
         <div>
           <h4 className="font-semibold text-slate-900">
@@ -70,6 +66,8 @@ export default function FavoritePlacePicker({
         </span>
       </div>
 
+      {/* Loading */}
+
       {isLoading && (
         <p
           role="status"
@@ -78,6 +76,8 @@ export default function FavoritePlacePicker({
           즐겨찾기를 불러오는 중입니다.
         </p>
       )}
+
+      {/* Error */}
 
       {error && (
         <div
@@ -103,6 +103,8 @@ export default function FavoritePlacePicker({
         </div>
       )}
 
+      {/* Empty State */}
+
       {!isLoading &&
         !error &&
         favorites.length === 0 && (
@@ -121,6 +123,8 @@ export default function FavoritePlacePicker({
             </p>
           </div>
         )}
+
+      {/* Search & List */}
 
       {!isLoading &&
         !error &&
@@ -153,60 +157,93 @@ export default function FavoritePlacePicker({
               className="mb-3 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none focus:border-blue-500"
             />
 
-            {filteredFavorites.length === 0 ? (
-              <p className="py-6 text-center text-sm text-slate-500">
-                검색 결과가 없습니다.
+            {isSearching && (
+              <p
+                role="status"
+                className="py-4 text-center text-sm text-slate-500"
+              >
+                장소 정보를 검색하고 있습니다.
               </p>
-            ) : (
-              <div className="max-h-80 space-y-2 overflow-y-auto">
-                {filteredFavorites.map(
-                  ({ id, place }) => (
-                    <article
-                      key={id}
-                      className="rounded-lg border border-slate-200 bg-white p-3"
-                    >
-                      <div className="flex items-center gap-3">
-                        <span
-                          aria-hidden="true"
-                          className="text-red-500"
-                        >
-                          ♥
-                        </span>
+            )}
 
-                        <div className="min-w-0 flex-1">
-                          <h5 className="break-words text-sm font-semibold text-slate-900">
-                            {place.name}
-                          </h5>
+            {!isSearching && failedCount > 0 && (
+              <div
+                role="alert"
+                className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3"
+              >
+                <p className="text-xs text-amber-700">
+                  {failedCount}개 장소의 정보를
+                  조회하지 못했습니다.
+                </p>
 
-                          {place.address && (
-                            <p className="mt-1 break-words text-xs text-slate-500">
-                              {place.address}
-                            </p>
-                          )}
-
-                          {place.category && (
-                            <p className="mt-1 text-xs text-slate-400">
-                              {place.category}
-                            </p>
-                          )}
-                        </div>
-
-                        <button
-                          type="button"
-                          disabled={isDisabled}
-                          onClick={() =>
-                            onSelect(place)
-                          }
-                          aria-label={`${place.name} 선택`}
-                          className="shrink-0 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          선택
-                        </button>
-                      </div>
-                    </article>
-                  ),
-                )}
+                <button
+                  type="button"
+                  disabled={isDisabled}
+                  onClick={retry}
+                  className="mt-2 text-xs font-semibold text-amber-700 underline disabled:opacity-50"
+                >
+                  다시 시도
+                </button>
               </div>
+            )}
+
+            {!isSearching && (
+              <>
+                {filteredFavorites.length === 0 ? (
+                  <p className="py-6 text-center text-sm text-slate-500">
+                    확인 가능한 검색 결과가 없습니다.
+                  </p>
+                ) : (
+                  <div className="max-h-80 space-y-2 overflow-y-auto">
+                    {filteredFavorites.map(
+                      ({ id, place }) => {
+                        const canSelect =
+                          place.source === "manual" ||
+                          (
+                            place.source === "google" &&
+                            Boolean(place.external_place_id)
+                          );
+
+                        return (
+                          <article
+                            key={id}
+                            className="rounded-lg border border-slate-200 bg-white p-3"
+                          >
+                            <div className="flex items-start gap-3">
+                              <span
+                                aria-hidden="true"
+                                className="mt-1 text-red-500"
+                              >
+                                ♥
+                              </span>
+
+                              <div className="min-w-0 flex-1 break-words">
+                                <LivePlaceInfo
+                                  place={place}
+                                />
+                              </div>
+
+                              <button
+                                type="button"
+                                disabled={
+                                  isDisabled ||
+                                  !canSelect
+                                }
+                                onClick={() =>
+                                  onSelect(place)
+                                }
+                                className="shrink-0 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                선택
+                              </button>
+                            </div>
+                          </article>
+                        );
+                      },
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </>
         )}

@@ -5,9 +5,8 @@ import Link from "next/link";
 
 import FavoriteCard from "@/components/FavoriteCard";
 
-import {
-  useFavorites,
-} from "@/contexts/FavoriteContext";
+import { useFavorites } from "@/contexts/FavoriteContext";
+import { useFavoriteSearch } from "@/hooks/useFavoriteSearch";
 
 export default function FavoriteList() {
   const {
@@ -18,31 +17,27 @@ export default function FavoriteList() {
     refreshFavorites,
   } = useFavorites();
 
-  const [query, setQuery] =
-    useState("");
+  const [query, setQuery] = useState("");
 
-  const normalizedQuery =
-    query.trim().toLowerCase();
+  const {
+    filteredFavorites,
+    isSearching,
+    failedCount,
+    retry,
+  } = useFavoriteSearch(
+    favorites,
+    query,
+  );
 
-  const filteredFavorites =
-    favorites.filter((favorite) => {
-      const { place } = favorite;
-
-      const searchableText = [
-        place.name,
-        place.address ?? "",
-        place.category ?? "",
-      ]
-        .join(" ")
-        .toLowerCase();
-
-      return searchableText.includes(
-        normalizedQuery,
-      );
-    });
+  function handleRefresh() {
+    refreshFavorites();
+    retry();
+  }
 
   return (
     <section className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8">
+      {/* Header */}
+
       <header className="mb-8">
         <p className="text-sm font-semibold text-blue-600">
           MY FAVORITES
@@ -62,9 +57,11 @@ export default function FavoriteList() {
 
           <button
             type="button"
-            onClick={refreshFavorites}
+            onClick={handleRefresh}
             disabled={
-              isLoading || isMutating
+              isLoading ||
+              isMutating ||
+              isSearching
             }
             className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -74,6 +71,8 @@ export default function FavoriteList() {
           </button>
         </div>
       </header>
+
+      {/* Error */}
 
       {error && (
         <div
@@ -90,16 +89,16 @@ export default function FavoriteList() {
 
           <button
             type="button"
-            onClick={refreshFavorites}
-            disabled={
-              isLoading || isMutating
-            }
+            onClick={handleRefresh}
+            disabled={isLoading || isMutating}
             className="mt-3 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
           >
             다시 불러오기
           </button>
         </div>
       )}
+
+      {/* Loading */}
 
       {isLoading && (
         <div
@@ -115,6 +114,8 @@ export default function FavoriteList() {
         </div>
       )}
 
+      {/* Mutation Status */}
+
       {isMutating && (
         <p
           role="status"
@@ -123,6 +124,8 @@ export default function FavoriteList() {
           즐겨찾기를 변경하고 있습니다.
         </p>
       )}
+
+      {/* Empty State */}
 
       {!isLoading &&
         !error &&
@@ -154,8 +157,10 @@ export default function FavoriteList() {
           </div>
         )}
 
+      {/* Favorite List */}
+
       {favorites.length > 0 && (
-        <div aria-busy={isLoading}>
+        <div aria-busy={isLoading || isSearching}>
           <div className="mb-6 rounded-xl border border-slate-200 bg-white p-4">
             <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
               <div>
@@ -198,40 +203,82 @@ export default function FavoriteList() {
             </p>
           )}
 
-          <p className="mb-4 text-sm text-slate-500">
-            전체 {favorites.length}개 중{" "}
-            {filteredFavorites.length}개 표시
-          </p>
+          {/* Search Loading */}
 
-          {filteredFavorites.length === 0 ? (
-            <div className="rounded-xl border border-slate-200 bg-white p-10 text-center">
-              <h2 className="font-semibold text-slate-900">
-                검색 결과가 없습니다.
-              </h2>
+          {isSearching && (
+            <div
+              role="status"
+              className="flex items-center justify-center gap-3 rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-600"
+            >
+              <span
+                aria-hidden="true"
+                className="h-5 w-5 animate-spin rounded-full border-2 border-blue-600 border-t-transparent"
+              />
 
-              <p className="mt-2 text-sm text-slate-500">
-                다른 검색어로 다시 검색해 주세요.
+              장소 정보를 검색하고 있습니다.
+            </div>
+          )}
+
+          {/* Partial Failure */}
+
+          {!isSearching && failedCount > 0 && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4"
+            >
+              <p className="text-sm text-amber-700">
+                {failedCount}개 장소의 정보를
+                불러오지 못했습니다.
               </p>
 
               <button
                 type="button"
-                onClick={() => setQuery("")}
-                className="mt-4 text-sm font-semibold text-blue-600 hover:underline"
+                onClick={retry}
+                className="mt-2 text-sm font-semibold text-amber-700 underline"
               >
-                검색어 초기화
+                다시 시도
               </button>
             </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
-              {filteredFavorites.map(
-                (favorite) => (
-                  <FavoriteCard
-                    key={favorite.id}
-                    favorite={favorite}
-                  />
-                ),
+          )}
+
+          {!isSearching && (
+            <>
+              <p className="mb-4 text-sm text-slate-500">
+                전체 {favorites.length}개 중{" "}
+                {filteredFavorites.length}개 표시
+              </p>
+
+              {filteredFavorites.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-10 text-center">
+                  <h2 className="font-semibold text-slate-900">
+                    확인 가능한 검색 결과가 없습니다.
+                  </h2>
+
+                  <p className="mt-2 text-sm text-slate-500">
+                    다른 검색어로 다시 검색해 주세요.
+                  </p>
+
+                  <button
+                    type="button"
+                    onClick={() => setQuery("")}
+                    className="mt-4 text-sm font-semibold text-blue-600 hover:underline"
+                  >
+                    검색어 초기화
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
+                  {filteredFavorites.map(
+                    (favorite) => (
+                      <FavoriteCard
+                        key={favorite.id}
+                        favorite={favorite}
+                      />
+                    ),
+                  )}
+                </div>
               )}
-            </div>
+            </>
           )}
         </div>
       )}

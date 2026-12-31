@@ -1,15 +1,12 @@
 "use client";
 
-import {
-  useId,
-  useRef,
-  useState,
-} from "react";
-
+import { useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
 import PlaceSearch from "@/components/PlaceSearch";
 import SelectedPlaceCard from "@/components/SelectedPlaceCard";
+import FavoritePlacePicker from "@/components/FavoritePlacePicker";
+import LivePlaceInfo from "@/components/LivePlaceInfo";
 
 import { createSchedule } from "@/lib/schedule";
 import { createPlace } from "@/lib/place";
@@ -39,7 +36,7 @@ interface ScheduleCreateFormProps {
   onCancel: () => void;
 }
 
-type PlaceMode = "manual" | "search";
+type PlaceMode = "manual" | "search" | "favorite";
 
 export default function ScheduleCreateForm({
   tripId,
@@ -66,32 +63,25 @@ export default function ScheduleCreateForm({
   const [savedPlace, setSavedPlace] =
     useState<PlaceResponse | null>(null);
 
-  const [loading, setLoading] =
-    useState(false);
-
-  const [error, setError] =
-    useState("");
-
-  const [submitStatus, setSubmitStatus] =
-    useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [submitStatus, setSubmitStatus] = useState("");
 
   const submitting = useRef(false);
 
-  function handlePlaceModeChange(
-    mode: PlaceMode,
-  ) {
-    if (loading || submitting.current) {
+  function handlePlaceModeChange(mode: PlaceMode) {
+    if (submitting.current || mode === placeMode) {
       return;
     }
 
     setPlaceMode(mode);
+    setSelectedPlace(null);
+    setSavedPlace(null);
     setError("");
   }
 
-  function handleSelectPlace(
-    result: PlaceSearchResult,
-  ) {
-    if (loading || submitting.current) {
+  function handleSelectPlace(result: PlaceSearchResult) {
+    if (submitting.current) {
       return;
     }
 
@@ -100,8 +90,23 @@ export default function ScheduleCreateForm({
     setError("");
   }
 
+  function handleSelectFavorite(favoritePlace: PlaceResponse) {
+    if (submitting.current) {
+      return;
+    }
+
+    if (favoritePlace.source === "unknown") {
+      setError("출처를 확인할 수 없는 장소입니다.");
+      return;
+    }
+
+    setSelectedPlace(favoritePlace);
+    setSavedPlace(favoritePlace);
+    setError("");
+  }
+
   function handleRemovePlace() {
-    if (loading || submitting.current) {
+    if (submitting.current) {
       return;
     }
 
@@ -122,6 +127,10 @@ export default function ScheduleCreateForm({
     setError("");
 
     const normalizedTitle = title.trim();
+    const normalizedPlace = place.trim();
+    const normalizedMemo = memo.trim();
+
+    // 1. 제목 검증
 
     if (!normalizedTitle) {
       setError("일정 제목을 입력해 주세요.");
@@ -133,59 +142,75 @@ export default function ScheduleCreateForm({
       return;
     }
 
-    if (
-      startTime &&
-      endTime &&
-      endTime <= startTime
-    ) {
-      setError(
-        "종료 시간은 시작 시간보다 늦어야 합니다.",
-      );
+    // 2. 시간 검증
+
+    if (startTime && endTime && endTime <= startTime) {
+      setError("종료 시간은 시작 시간보다 늦어야 합니다.");
       return;
     }
 
+    // 3. 직접 입력 장소 검증
+
     if (
       placeMode === "manual" &&
-      place.trim().length > 200
+      normalizedPlace.length > 200
     ) {
       setError("장소는 200자 이하여야 합니다.");
       return;
     }
 
-    if (memo.trim().length > 500) {
+    // 4. 메모 검증
+
+    if (normalizedMemo.length > 500) {
       setError("메모는 500자 이하여야 합니다.");
       return;
     }
 
-    if (
-      placeMode === "search" &&
-      !selectedPlace
-    ) {
-      setError(
-        "검색 결과에서 장소를 선택해 주세요.",
-      );
-      return;
+    // 5. 검색 및 즐겨찾기 장소 검증
+
+    if (placeMode !== "manual") {
+      if (!selectedPlace) {
+        setError("장소를 선택해 주세요.");
+        return;
+      }
+
+      if (
+        placeMode === "favorite" &&
+        !savedPlace
+      ) {
+        setError("즐겨찾기 장소를 다시 선택해 주세요.");
+        return;
+      }
+
+      if (
+        !savedPlace &&
+        !selectedPlace.external_place_id
+      ) {
+        setError("유효한 Google Place ID가 없습니다.");
+        return;
+      }
+
+      if (
+        !savedPlace &&
+        (
+          !selectedPlace.name.trim() ||
+          selectedPlace.name.trim().length > 200
+        )
+      ) {
+        setError("선택한 장소 이름이 유효하지 않습니다.");
+        return;
+      }
     }
 
-    if (
-      placeMode === "search" &&
-      selectedPlace &&
-      (
-        !selectedPlace.name.trim() ||
-        selectedPlace.name.trim().length > 200
-      )
-    ) {
-      setError(
-        "선택한 장소 이름이 유효하지 않습니다.",
-      );
-      return;
-    }
+    // 6. 시간 정규화
 
     const normalizedStartTime =
       startTime ? `${startTime}:00` : null;
 
     const normalizedEndTime =
       endTime ? `${endTime}:00` : null;
+
+    // 7. 일정 충돌 검사
 
     const conflict = findScheduleConflict(
       schedules,
@@ -194,11 +219,11 @@ export default function ScheduleCreateForm({
     );
 
     if (conflict) {
-      setError(
-        `"${conflict.title}" 일정과 시간이 겹칩니다.`,
-      );
+      setError(`"${conflict.title}" 일정과 시간이 겹칩니다.`);
       return;
     }
+
+    // 8. 중복 제출 방지
 
     submitting.current = true;
     setLoading(true);
@@ -206,18 +231,18 @@ export default function ScheduleCreateForm({
     let placeName: string | null = null;
     let placeId: number | null = null;
 
-    let stage: "place" | "schedule" =
-      "schedule";
+    let stage: "place" | "schedule" = "schedule";
 
     try {
-      if (
-        placeMode === "search" &&
-        selectedPlace
-      ) {
+      // 9. 장소 참조 저장
+
+      if (placeMode !== "manual" && selectedPlace) {
         stage = "place";
 
         setSubmitStatus(
-          "선택한 장소를 저장하고 있습니다...",
+          savedPlace
+            ? "기존 장소를 연결하고 있습니다..."
+            : "장소 참조를 저장하고 있습니다...",
         );
 
         const storedPlace =
@@ -226,17 +251,20 @@ export default function ScheduleCreateForm({
 
         setSavedPlace(storedPlace);
 
-        placeName = storedPlace.name;
+        // 연결된 장소 이름은 중복 저장하지 않는다.
+        placeName = null;
         placeId = storedPlace.id;
       } else {
-        placeName = place.trim() || null;
+        // 직접 입력한 장소만 문자열로 저장한다.
+        placeName = normalizedPlace || null;
+        placeId = null;
       }
+
+      // 10. 일정 생성
 
       stage = "schedule";
 
-      setSubmitStatus(
-        "일정을 저장하고 있습니다...",
-      );
+      setSubmitStatus("일정을 저장하고 있습니다...");
 
       const data: ScheduleCreateRequest = {
         title: normalizedTitle,
@@ -244,14 +272,11 @@ export default function ScheduleCreateForm({
         end_time: normalizedEndTime,
         place: placeName,
         place_id: placeId,
-        memo: memo.trim() || null,
+        memo: normalizedMemo || null,
         order_index: nextOrderIndex,
       };
 
-      await createSchedule(
-        tripDayId,
-        data,
-      );
+      await createSchedule(tripDayId, data);
 
       onCreated();
     } catch (err) {
@@ -286,8 +311,11 @@ export default function ScheduleCreateForm({
 
       <form
         onSubmit={handleSubmit}
+        aria-busy={loading}
         className="space-y-4"
       >
+        {/* 일정 제목 */}
+
         <div>
           <label
             htmlFor={`${formId}-title`}
@@ -310,6 +338,8 @@ export default function ScheduleCreateForm({
             className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 outline-none focus:border-blue-500"
           />
         </div>
+
+        {/* 시작 및 종료 시간 */}
 
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
@@ -353,44 +383,50 @@ export default function ScheduleCreateForm({
           </div>
         </div>
 
+        {/* 장소 입력 방식 */}
+
         <div className="space-y-3">
           <p className="text-sm font-medium text-slate-700">
             장소 입력 방식
           </p>
 
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              aria-pressed={placeMode === "manual"}
-              disabled={loading}
-              onClick={() =>
-                handlePlaceModeChange("manual")
-              }
-              className={`rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50 ${
-                placeMode === "manual"
-                  ? "bg-blue-600 text-white"
-                  : "border border-slate-300 bg-white text-slate-600"
-              }`}
-            >
-              직접 입력
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={placeMode === "search"}
-              disabled={loading}
-              onClick={() =>
-                handlePlaceModeChange("search")
-              }
-              className={`rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50 ${
-                placeMode === "search"
-                  ? "bg-blue-600 text-white"
-                  : "border border-slate-300 bg-white text-slate-600"
-              }`}
-            >
-              장소 검색
-            </button>
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                {
+                  value: "manual",
+                  label: "직접 입력",
+                },
+                {
+                  value: "search",
+                  label: "장소 검색",
+                },
+                {
+                  value: "favorite",
+                  label: "즐겨찾기",
+                },
+              ] as const
+            ).map(({ value, label }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={placeMode === value}
+                disabled={loading}
+                onClick={() =>
+                  handlePlaceModeChange(value)
+                }
+                className={`rounded-lg border px-3 py-2.5 text-sm font-semibold transition-colors disabled:opacity-50 ${
+                  placeMode === value
+                    ? "border-blue-600 bg-blue-600 text-white"
+                    : "border-slate-300 bg-white text-slate-600"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
+
+          {/* 직접 입력 */}
 
           {placeMode === "manual" ? (
             <div>
@@ -415,32 +451,70 @@ export default function ScheduleCreateForm({
               />
 
               <p className="mt-2 text-xs text-slate-500">
-                장소 이름만 직접 저장합니다.
+                직접 입력한 장소 이름을 저장합니다.
               </p>
             </div>
-          ) : (
-            <div className="space-y-3">
-              {selectedPlace ? (
-                <SelectedPlaceCard
-                  place={selectedPlace}
-                  disabled={loading}
-                  onRemove={handleRemovePlace}
-                />
-              ) : (
-                <PlaceSearch
-                  tripId={tripId}
-                  disabled={loading}
-                  onSelect={handleSelectPlace}
-                />
-              )}
 
-              <p className="text-xs text-slate-500">
-                검색한 장소는 일정 추가 시
-                장소 정보와 함께 저장됩니다.
-              </p>
+          /* 선택된 기존 장소 */
+
+          ) : savedPlace ? (
+            <div className="rounded-xl border border-blue-200 bg-white p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <p className="mb-2 text-xs font-semibold text-blue-600">
+                    선택된 장소
+                  </p>
+
+                  <LivePlaceInfo place={savedPlace} />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleRemovePlace}
+                  className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 disabled:opacity-50"
+                >
+                  선택 해제
+                </button>
+              </div>
             </div>
+
+          /* 선택된 검색 결과 */
+
+          ) : selectedPlace ? (
+            <SelectedPlaceCard
+              place={selectedPlace}
+              disabled={loading}
+              onRemove={handleRemovePlace}
+            />
+
+          /* 장소 검색 */
+
+          ) : placeMode === "search" ? (
+            <PlaceSearch
+              tripId={tripId}
+              disabled={loading}
+              onSelect={handleSelectPlace}
+            />
+
+          /* 즐겨찾기 선택 */
+
+          ) : (
+            <FavoritePlacePicker
+              disabled={loading}
+              onSelect={handleSelectFavorite}
+            />
+          )}
+
+          {placeMode !== "manual" && (
+            <p className="text-xs text-slate-500">
+              장소 참조를 일정에 연결하며,
+              Google 장소 정보는 실시간으로 조회합니다.
+            </p>
           )}
         </div>
+
+        {/* 메모 */}
 
         <div>
           <label
@@ -468,6 +542,8 @@ export default function ScheduleCreateForm({
           </p>
         </div>
 
+        {/* 저장 상태 */}
+
         {submitStatus && (
           <p
             role="status"
@@ -477,6 +553,8 @@ export default function ScheduleCreateForm({
           </p>
         )}
 
+        {/* 오류 메시지 */}
+
         {error && (
           <p
             role="alert"
@@ -485,6 +563,8 @@ export default function ScheduleCreateForm({
             {error}
           </p>
         )}
+
+        {/* 버튼 */}
 
         <div className="flex flex-wrap justify-end gap-3">
           <button
@@ -501,9 +581,7 @@ export default function ScheduleCreateForm({
             disabled={loading}
             className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {loading
-              ? "저장 중..."
-              : "일정 추가"}
+            {loading ? "저장 중..." : "일정 추가"}
           </button>
         </div>
       </form>

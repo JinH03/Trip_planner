@@ -1,16 +1,12 @@
 "use client";
 
-import {
-  useId,
-  useRef,
-  useState,
-} from "react";
-
+import { useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
 import PlaceSearch from "@/components/PlaceSearch";
 import SelectedPlaceCard from "@/components/SelectedPlaceCard";
 import FavoritePlacePicker from "@/components/FavoritePlacePicker";
+import LivePlaceInfo from "@/components/LivePlaceInfo";
 
 import { updateSchedule } from "@/lib/schedule";
 import { createPlace } from "@/lib/place";
@@ -39,25 +35,16 @@ interface ScheduleEditFormProps {
   onCancel: () => void;
 }
 
-type PlaceMode =
-  | "manual"
-  | "search"
-  | "favorite";
+type PlaceMode = "manual" | "search" | "favorite";
 
-function timeToSeconds(
-  value: string,
-): number {
+function timeToSeconds(value: string): number {
   const [
     hours = 0,
     minutes = 0,
     seconds = 0,
   ] = value.split(":").map(Number);
 
-  return (
-    hours * 3600 +
-    minutes * 60 +
-    seconds
-  );
+  return hours * 3600 + minutes * 60 + seconds;
 }
 
 export default function ScheduleEditForm({
@@ -76,10 +63,15 @@ export default function ScheduleEditForm({
     schedule.end_time?.slice(0, 5) ?? "";
 
   const initialPlaceMode: PlaceMode =
-    schedule.place_info ||
-    schedule.place_id !== null
+    schedule.place_info || schedule.place_id !== null
       ? "search"
       : "manual";
+
+  // 연결된 장소의 기존 이름을 직접 입력값으로 복사하지 않는다.
+  const initialManualPlace =
+    initialPlaceMode === "manual"
+      ? schedule.place ?? ""
+      : "";
 
   const [title, setTitle] =
     useState(schedule.title);
@@ -91,7 +83,7 @@ export default function ScheduleEditForm({
     useState(initialEndTime);
 
   const [place, setPlace] =
-    useState(schedule.place ?? "");
+    useState(initialManualPlace);
 
   const [memo, setMemo] =
     useState(schedule.memo ?? "");
@@ -109,24 +101,21 @@ export default function ScheduleEditForm({
       schedule.place_info,
     );
 
-  const [loading, setLoading] =
-    useState(false);
-
-  const [error, setError] =
-    useState("");
-
-  const [submitStatus, setSubmitStatus] =
-    useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [submitStatus, setSubmitStatus] = useState("");
 
   const submitting = useRef(false);
 
+  // 장소 변경 여부 확인
+
   const hasPlaceChanges =
     placeMode === "manual"
-      ? place.trim() !==
-          (schedule.place ?? "") ||
+      ? place.trim() !== initialManualPlace.trim() ||
         schedule.place_id !== null
       : savedPlace !== null
-        ? savedPlace.id !== schedule.place_id
+        ? savedPlace.id !== schedule.place_id ||
+          schedule.place !== null
         : selectedPlace !== schedule.place_info ||
           placeMode !== initialPlaceMode;
 
@@ -137,13 +126,8 @@ export default function ScheduleEditForm({
     memo.trim() !== (schedule.memo ?? "") ||
     hasPlaceChanges;
 
-  function handlePlaceModeChange(
-    mode: PlaceMode,
-  ) {
-    if (
-      submitting.current ||
-      mode === placeMode
-    ) {
+  function handlePlaceModeChange(mode: PlaceMode) {
+    if (submitting.current || mode === placeMode) {
       return;
     }
 
@@ -153,9 +137,7 @@ export default function ScheduleEditForm({
     setError("");
   }
 
-  function handleSelectPlace(
-    result: PlaceSearchResult,
-  ) {
+  function handleSelectPlace(result: PlaceSearchResult) {
     if (submitting.current) {
       return;
     }
@@ -165,10 +147,13 @@ export default function ScheduleEditForm({
     setError("");
   }
 
-  function handleSelectFavorite(
-    favoritePlace: PlaceResponse,
-  ) {
+  function handleSelectFavorite(favoritePlace: PlaceResponse) {
     if (submitting.current) {
+      return;
+    }
+
+    if (favoritePlace.source === "unknown") {
+      setError("출처를 확인할 수 없는 장소입니다.");
       return;
     }
 
@@ -192,10 +177,7 @@ export default function ScheduleEditForm({
   ) {
     event.preventDefault();
 
-    if (
-      submitting.current ||
-      !hasChanges
-    ) {
+    if (submitting.current || !hasChanges) {
       return;
     }
 
@@ -208,21 +190,17 @@ export default function ScheduleEditForm({
     // 1. 일정 제목 검증
 
     if (!trimmedTitle) {
-      setError(
-        "일정 제목을 입력해 주세요.",
-      );
+      setError("일정 제목을 입력해 주세요.");
       return;
     }
 
     if (trimmedTitle.length > 200) {
-      setError(
-        "일정 제목은 200자 이하로 입력해 주세요.",
-      );
+      setError("일정 제목은 200자 이하로 입력해 주세요.");
       return;
     }
 
-    // 2. 시간 데이터 정규화
-    // 변경하지 않은 시간은 기존 초 단위까지 유지
+    // 2. 시간 정규화
+    // 변경하지 않은 시간은 기존 초 단위까지 유지한다.
 
     const nextStartTime =
       startTime === initialStartTime
@@ -246,9 +224,7 @@ export default function ScheduleEditForm({
       timeToSeconds(nextEndTime) <=
         timeToSeconds(nextStartTime)
     ) {
-      setError(
-        "종료 시간은 시작 시간보다 늦어야 합니다.",
-      );
+      setError("종료 시간은 시작 시간보다 늦어야 합니다.");
       return;
     }
 
@@ -258,9 +234,7 @@ export default function ScheduleEditForm({
       placeMode === "manual" &&
       trimmedPlace.length > 200
     ) {
-      setError(
-        "장소 이름은 200자 이하로 입력해 주세요.",
-      );
+      setError("장소 이름은 200자 이하로 입력해 주세요.");
       return;
     }
 
@@ -268,22 +242,7 @@ export default function ScheduleEditForm({
 
     if (placeMode !== "manual") {
       if (!selectedPlace) {
-        setError(
-          "장소를 선택해 주세요.",
-        );
-        return;
-      }
-
-      const selectedName =
-        selectedPlace.name.trim();
-
-      if (
-        !selectedName ||
-        selectedName.length > 200
-      ) {
-        setError(
-          "유효한 장소 이름을 선택해 주세요.",
-        );
+        setError("장소를 선택해 주세요.");
         return;
       }
 
@@ -291,24 +250,45 @@ export default function ScheduleEditForm({
         placeMode === "favorite" &&
         !savedPlace
       ) {
+        setError("즐겨찾기 장소를 다시 선택해 주세요.");
+        return;
+      }
+
+      if (savedPlace?.source === "unknown") {
         setError(
-          "즐겨찾기 장소를 다시 선택해 주세요.",
+          "출처를 확인할 수 없는 장소입니다. 장소를 다시 선택해 주세요.",
         );
+        return;
+      }
+
+      if (
+        !savedPlace &&
+        !selectedPlace.external_place_id
+      ) {
+        setError("유효한 Google Place ID가 없습니다.");
+        return;
+      }
+
+      if (
+        !savedPlace &&
+        (
+          !selectedPlace.name.trim() ||
+          selectedPlace.name.trim().length > 200
+        )
+      ) {
+        setError("유효한 장소 이름을 선택해 주세요.");
         return;
       }
     }
 
-    // 6. 메모 길이 검증
+    // 6. 메모 검증
 
     if (trimmedMemo.length > 500) {
-      setError(
-        "메모는 500자 이하로 입력해 주세요.",
-      );
+      setError("메모는 500자 이하로 입력해 주세요.");
       return;
     }
 
-    // 7. 기존 일정과 시간 충돌 검사
-    // 현재 수정 중인 일정은 검사 대상에서 제외
+    // 7. 일정 시간 충돌 검사
 
     const conflictingSchedule =
       findScheduleConflict(
@@ -330,25 +310,21 @@ export default function ScheduleEditForm({
     submitting.current = true;
     setLoading(true);
 
-    let stage: "place" | "schedule" =
-      "schedule";
+    let stage: "place" | "schedule" = "schedule";
 
     try {
       let placeName: string | null = null;
       let placeId: number | null = null;
 
-      // 9. 장소 저장 및 기존 ID 재사용
+      // 9. 장소 참조 저장 및 기존 ID 재사용
 
-      if (
-        placeMode !== "manual" &&
-        selectedPlace
-      ) {
+      if (placeMode !== "manual" && selectedPlace) {
         stage = "place";
 
         setSubmitStatus(
           savedPlace
-            ? "기존 장소 정보를 확인하고 있습니다."
-            : "장소 정보를 저장하고 있습니다.",
+            ? "기존 장소를 연결하고 있습니다."
+            : "장소 참조를 저장하고 있습니다.",
         );
 
         const storedPlace =
@@ -357,20 +333,20 @@ export default function ScheduleEditForm({
 
         setSavedPlace(storedPlace);
 
-        placeName = storedPlace.name;
+        // 연결된 장소 이름은 일정에 중복 저장하지 않는다.
+        placeName = null;
         placeId = storedPlace.id;
       } else {
+        // 직접 입력 모드에서는 기존 장소 연결을 해제한다.
         placeName = trimmedPlace || null;
         placeId = null;
       }
 
-      // 10. 일정 수정 요청 데이터 생성
+      // 10. 일정 수정 요청 데이터
 
       stage = "schedule";
 
-      setSubmitStatus(
-        "일정을 수정하고 있습니다.",
-      );
+      setSubmitStatus("일정을 수정하고 있습니다.");
 
       const data: ScheduleUpdateRequest = {
         title: trimmedTitle,
@@ -390,8 +366,6 @@ export default function ScheduleEditForm({
         data,
       );
 
-      // 12. 부모 컴포넌트에 수정 완료 전달
-
       onUpdated();
     } catch (err) {
       if (err instanceof ApiError) {
@@ -406,7 +380,7 @@ export default function ScheduleEditForm({
       } else {
         setError(
           stage === "place"
-            ? "장소 저장 결과를 확인하지 못했습니다. 다시 시도해 주세요."
+            ? "장소 저장 결과를 확인하지 못했습니다. 다시 시도하기 전에 저장 상태를 확인해 주세요."
             : "일정 수정 결과를 확인하지 못했습니다. 최신 일정을 확인해 주세요.",
         );
       }
@@ -588,7 +562,31 @@ export default function ScheduleEditForm({
             className="w-full rounded-lg border border-slate-300 bg-white px-4 py-3 text-sm outline-none focus:border-blue-500 disabled:bg-slate-100"
           />
 
-        /* 선택된 장소 */
+        /* 기존 저장 장소 */
+
+        ) : savedPlace ? (
+          <div className="rounded-xl border border-blue-200 bg-white p-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="mb-2 text-xs font-semibold text-blue-600">
+                  선택된 장소
+                </p>
+
+                <LivePlaceInfo place={savedPlace} />
+              </div>
+
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleRemovePlace}
+                className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 disabled:opacity-50"
+              >
+                선택 해제
+              </button>
+            </div>
+          </div>
+
+        /* 선택된 검색 결과 */
 
         ) : selectedPlace ? (
           <SelectedPlaceCard
@@ -613,6 +611,13 @@ export default function ScheduleEditForm({
             disabled={loading}
             onSelect={handleSelectFavorite}
           />
+        )}
+
+        {placeMode !== "manual" && (
+          <p className="mt-2 text-xs text-slate-500">
+            장소 참조를 연결하며,
+            Google 장소 정보는 실시간으로 조회합니다.
+          </p>
         )}
       </div>
 
@@ -686,7 +691,7 @@ export default function ScheduleEditForm({
           type="button"
           onClick={onCancel}
           disabled={loading}
-          className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+          className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
         >
           취소
         </button>
@@ -696,9 +701,7 @@ export default function ScheduleEditForm({
           disabled={loading || !hasChanges}
           className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {loading
-            ? "수정 중..."
-            : "수정 완료"}
+          {loading ? "수정 중..." : "수정 완료"}
         </button>
       </div>
     </form>

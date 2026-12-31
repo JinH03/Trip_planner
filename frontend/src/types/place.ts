@@ -1,3 +1,8 @@
+export type PlaceSource =
+  | "google"
+  | "manual"
+  | "unknown";
+
 export interface PlaceSearchResult {
   name: string;
   address: string | null;
@@ -13,6 +18,7 @@ export type PlaceCreateRequest =
 export interface PlaceResponse
   extends PlaceSearchResult {
   id: number;
+  source: PlaceSource;
   created_at: string;
 }
 

@@ -60,6 +60,7 @@ function createTestSchedule(
             longitude,
             category: "tourist_attraction",
             external_place_id: null,
+            source: "manual",
             created_at: CREATED_AT,
           }
         : null,
