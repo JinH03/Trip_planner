@@ -1,3 +1,4 @@
+
 import os
 import time
 from urllib.parse import quote
@@ -8,6 +9,10 @@ from dotenv import load_dotenv
 from fastapi import HTTPException
 
 from backend.schemas.place import GooglePlaceDetails
+
+from backend.services.place_attribution import (
+    parse_place_attributions,
+)
 
 
 load_dotenv()
@@ -25,7 +30,8 @@ FIELD_MASK = (
     "displayName,"
     "formattedAddress,"
     "location,"
-    "primaryType"
+    "primaryType,"
+    "attributions"
 )
 
 MAX_ATTEMPTS = 3
@@ -77,12 +83,31 @@ def get_google_place_details(
 
             data = response.json()
 
+            if not isinstance(data, dict):
+                raise ValueError(
+                    "Invalid place response"
+                )
+
             display_name = data.get(
-                "displayName", {}
-            )
+                "displayName"
+            ) or {}
 
             location = data.get(
-                "location", {}
+                "location"
+            ) or {}
+
+            if not isinstance(display_name, dict):
+                raise ValueError(
+                    "Invalid display name"
+                )
+
+            if not isinstance(location, dict):
+                raise ValueError(
+                    "Invalid location"
+                )
+
+            attributions = parse_place_attributions(
+                data.get("attributions")
             )
 
             return GooglePlaceDetails(
@@ -92,6 +117,7 @@ def get_google_place_details(
                 latitude=location.get("latitude"),
                 longitude=location.get("longitude"),
                 category=data.get("primaryType"),
+                attributions=attributions,
             )
 
         except httpx.TimeoutException as exc:

@@ -13447,3 +13447,217 @@ Solution:
 Google Places 콘텐츠를 직접 저장하는 구조에서 Place ID 기반 참조 및 실시간 조회 구조로 리팩토링했다.
 
 기존 데이터베이스 관계를 유지하면서 외부 API 의존성을 분리하고, 변경된 서비스 계약에 맞춰 회귀 테스트를 개선했다.
+
+
+## Day 46 — Place Attribution & Map UX Optimization
+
+### 개발 목표
+
+- Google Places API의 제3자 데이터 제공자 정보 처리
+- 장소 검색 및 상세 조회 Attribution 응답 확장
+- Frontend 공통 Attribution 컴포넌트 구현
+- 동일 좌표의 여행 일정 마커 그룹화
+- 날짜 필터 변경 시 지도 선택 상태 개선
+- 불필요한 지도 Bounds 재계산 방지
+- 개발용 지도 테스트 페이지의 운영 환경 접근 제한
+
+### 1. Backend Attribution 처리
+
+Google Places API의 Text Search 및 Place Details 요청 Field Mask에 Attribution 필드를 추가하였다.
+
+- `places.attributions`
+- `attributions`
+
+외부 API 응답을 내부 응답 Schema로 변환하기 위해 `PlaceAttribution` 모델을 추가하였다.
+
+| Field | Type | Description |
+|---|---|---|
+| provider | string | 데이터 제공자 이름 |
+| provider_uri | string / null | 데이터 제공자 URL |
+
+`parse_place_attributions()`를 통해 외부 응답의 형식 검증, 공백 제거, 중복 제거 및 URL 검증을 수행한다.
+
+HTTP 및 HTTPS 이외의 URL Scheme과 사용자 인증 정보가 포함된 URL은 링크로 제공하지 않는다.
+
+Attribution 정보는 PostgreSQL에 별도로 저장하지 않고 실시간 API 응답에 포함하도록 설계하였다.
+
+### 2. Frontend Attribution Component
+
+장소 데이터 출처를 일관되게 표시하기 위해 공통 `PlaceAttribution` 컴포넌트를 구현하였다.
+
+적용 대상:
+
+- PlaceSearchCard
+- SelectedPlaceCard
+- LivePlaceInfo
+- FavoriteCard
+- FavoritePlacePicker
+- SchedulePlaceInfo
+- Map InfoWindow
+
+장소 출처를 `google`, `manual`, `unknown`으로 구분하고 Google 장소에 대한 출처 정보를 표시한다.
+
+제3자 데이터 제공자 URL은 Frontend에서도 검증하며 외부 링크에는 `noopener noreferrer` 속성을 적용한다.
+
+### 3. Same-coordinate Marker Grouping
+
+기존에는 일정마다 개별 지도 마커를 생성하여 동일 장소를 여러 번 방문하는 경우 마커가 겹치는 문제가 있었다.
+
+이를 해결하기 위해 좌표 기반 그룹화 알고리즘을 구현하였다.
+
+```text
+Schedule Markers
+       |
+       v
+Coordinate Validation
+       |
+       v
+Day Filtering
+       |
+       v
+Coordinate-based Grouping
+       |
+       v
+Google Maps Markers
+       |
+       v
+Grouped InfoWindow
+```
+
+위도와 경도를 조합한 문자열을 Map 자료구조의 Key로 사용한다.
+
+정확히 동일한 좌표의 일정은 하나의 그룹 마커로 표현하며 원본 좌표를 변경하지 않는다.
+
+- 개별 마커: 일정 순서 표시
+- 그룹 마커: 포함된 일정 개수 표시
+- 동일 날짜 그룹: 날짜별 색상 유지
+- 여러 날짜 그룹: 중립적인 색상 적용
+
+정렬을 포함한 전체 시간 복잡도는 O(n log n), 추가 공간 복잡도는 O(n)이다.
+
+### 4. Grouped InfoWindow
+
+그룹 마커를 클릭하면 해당 위치에 등록된 전체 일정 목록을 확인할 수 있도록 개선하였다.
+
+표시 정보:
+
+- 여행 일차
+- 일정 순서
+- 일정 제목
+- 장소 이름 및 주소
+- 시작 및 종료 시간
+- 일정 메모
+- 장소 데이터 출처
+
+일정 개수가 많아질 경우 InfoWindow 내부 스크롤을 사용한다.
+
+### 5. React Selection State Optimization
+
+초기 구현에서는 React key 변경을 통해 지도 선택 상태를 초기화하였다.
+
+그러나 지도 전체가 재생성되는 문제가 있어 날짜 필터 및 일정 식별 정보를 기반으로 선택 상태만 초기화하도록 개선하였다.
+
+그룹 객체 전체를 State에 저장하지 않고 그룹 ID를 저장하며 현재 그룹 목록에서 선택된 객체를 조회한다.
+
+이를 통해 오래된 객체 참조 문제와 불필요한 지도 재생성을 줄이도록 설계하였다.
+
+단, 표시할 마커가 없는 날짜에서는 지도 컴포넌트가 Unmount된다.
+
+### 6. Map Bounds Optimization
+
+기존 일정 단위 좌표 목록 대신 고유 좌표 집합을 기준으로 지도 Bounds를 계산한다.
+
+좌표 집합을 정렬하고 문자열 Signature로 변환하여 useEffect의 의존성으로 사용한다.
+
+동일 좌표에 일정이 추가되더라도 고유 좌표 집합이 변경되지 않으면 불필요한 fitBounds 호출을 방지할 수 있다.
+
+- 단일 좌표 자동 Zoom: 15
+- 다중 좌표 최대 자동 Zoom: 16
+- 지도 이벤트 Listener Cleanup 적용
+
+### 7. Development Map Test
+
+개발용 지도 테스트 페이지에 동일 좌표 일정 및 빈 날짜 테스트 데이터를 추가하였다.
+
+| Filter | Schedules with Coordinates | Map Markers |
+|---|---:|---:|
+| All | 7 | 4 |
+| Day 1 | 3 | 2 |
+| Day 2 | 3 | 2 |
+| Day 3 | 0 | 0 |
+| Day 4 | 1 | 1 |
+
+위 수치는 테스트 Fixture 기준 예상 결과이다.
+
+전체 일정 8개 중 좌표가 있는 일정 7개를 4개의 지도 마커로 표현하도록 구성하였다.
+
+### 8. Production Access Control
+
+개발용 `/map-test` 페이지에 Production 환경 접근 제한을 적용하였다.
+
+```typescript
+if (process.env.NODE_ENV === "production") {
+  notFound();
+}
+```
+
+운영 환경에서 불필요한 테스트 페이지 노출과 지도 API 사용을 방지하기 위한 조치이다.
+
+실제 여행 지도는 공식 정책 검토 및 운영 환경 검증이 완료될 때까지 Feature Flag로 비활성화한다.
+
+```env
+NEXT_PUBLIC_TRIP_MAP_ENABLED=false
+```
+
+### 9. Testing & Verification
+
+Backend:
+
+```bash
+python -m compileall -q backend
+python -m pytest tests/test_place_attribution.py tests/test_place_details_attribution.py -v
+python -m pytest -q --tb=short
+python -m alembic check
+```
+
+Frontend:
+
+```bash
+npm run lint
+npx next typegen
+npx tsc --noEmit
+npm run build
+```
+
+Browser verification:
+
+- 장소 검색 및 상세 조회 Attribution 표시
+- 즐겨찾기 및 일정 장소 정보 표시
+- 동일 좌표 마커 그룹화
+- 날짜별 지도 필터링
+- InfoWindow 선택 상태 초기화
+- 빈 날짜 처리
+- Production 테스트 페이지 접근 제한
+
+최종 테스트 결과 및 Build 결과는 실제 실행 로그를 기준으로 기록한다.
+
+### 10. Technical Decisions & Trade-offs
+
+- 외부 장소 데이터의 영구 저장보다 Place ID 기반 실시간 조회 구조를 유지한다.
+- 지도 마커의 실제 위치를 변경하지 않고 동일 좌표를 그룹화한다.
+- 공통 Attribution 컴포넌트를 사용하여 화면별 중복 구현을 줄인다.
+- 좌표 집합의 변경 여부를 기준으로 지도 Bounds 재계산을 제어한다.
+- 공식 정책 검토가 완료되지 않은 기능은 Feature Flag를 통해 공개를 보류한다.
+
+### 11. Known Limitations & Future Improvements
+
+- Google Maps 공식 정책 및 브랜드 표시 규격 최종 검증
+- 개인정보처리방침 및 이용약관 작성
+- 기존 여행 목적지 좌표의 출처 및 저장 조건 확인
+- Legacy Marker에서 AdvancedMarker로의 전환
+- 인접 좌표 기반 Marker Clustering
+- Frontend 자동화 테스트 확대
+- 실시간 장소 조회 요청량 및 비용 최적화
+- 운영 환경 API Key 제한 검증
+
+현재 구현은 외부 API 데이터 관리 위험을 줄이기 위한 기술적 개선이며, Google Maps Platform의 전체 정책 준수를 보장하는 것은 아니다.

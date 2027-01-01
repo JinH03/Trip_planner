@@ -135,7 +135,7 @@ export default function TripMapSection({
       )}
 
       <div className="mt-5">
-        <TripMap markers={filteredMarkers} />
+        <TripMap markers={filteredMarkers} selectedDay={activeDay} />
       </div>
 
       <div className="mt-5 flex flex-wrap gap-4">

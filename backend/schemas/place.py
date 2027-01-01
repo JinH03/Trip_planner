@@ -1,3 +1,4 @@
+
 from datetime import datetime
 from typing import Literal
 
@@ -5,6 +6,26 @@ from pydantic import BaseModel, Field, field_validator
 
 
 PlaceSource = Literal["google", "manual", "unknown"]
+
+
+class PlaceAttribution(BaseModel):
+    provider: str = Field(
+        min_length=1,
+    )
+
+    provider_uri: str | None = None
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, value: str):
+        value = value.strip()
+
+        if not value:
+            raise ValueError(
+                "Attribution provider cannot be empty"
+            )
+
+        return value
 
 
 class PlaceCreate(BaseModel):
@@ -46,7 +67,9 @@ class PlaceCreate(BaseModel):
         value = value.strip()
 
         if not value:
-            raise ValueError("Place name cannot be empty")
+            raise ValueError(
+                "Place name cannot be empty"
+            )
 
         return value
 
@@ -62,7 +85,9 @@ class PlaceCreate(BaseModel):
         value = value.strip()
 
         if not value:
-            raise ValueError("Place ID cannot be empty")
+            raise ValueError(
+                "Place ID cannot be empty"
+            )
 
         return value
 
@@ -85,6 +110,10 @@ class PlaceSearchResult(BaseModel):
 
     category: str | None = None
     external_place_id: str | None = None
+
+    attributions: list[PlaceAttribution] = Field(
+        default_factory=list,
+    )
 
 
 class PlaceResponse(PlaceSearchResult):

@@ -1,88 +1,101 @@
+
 "use client";
 
-import { useEffect, useRef } from "react";
+import {
+  useEffect,
+  useMemo,
+} from "react";
 
-import { useMap } from "@vis.gl/react-google-maps";
+import {
+  useMap,
+} from "@vis.gl/react-google-maps";
+
+import {
+  groupMapMarkers,
+} from "@/utils/map";
 
 import type {
-  TripMapProps,
+  TripMapMarker,
 } from "@/types/map";
+
+
+interface MapBoundsControllerProps {
+  markers: TripMapMarker[];
+}
+
+
+const MAX_AUTO_ZOOM = 16;
+
+const SINGLE_POSITION_ZOOM = 15;
+
+const BOUNDS_PADDING = 40;
+
 
 export default function MapBoundsController({
   markers,
-}: TripMapProps) {
+}: MapBoundsControllerProps) {
+
   const map = useMap();
 
-  const previousSignature =
-    useRef<string | null>(null);
-
-  const previousMap =
-    useRef<google.maps.Map | null>(null);
+  const coordinateSignature = useMemo(
+    () => JSON.stringify(
+      groupMapMarkers(markers)
+        .map((group) => [
+          group.latitude,
+          group.longitude,
+        ])
+        .sort(
+          (a, b) =>
+            a[0] - b[0] ||
+            a[1] - b[1],
+        ),
+    ),
+    [markers],
+  );
 
   useEffect(() => {
+
     if (!map) {
       return;
     }
 
-    if (previousMap.current !== map) {
-      previousMap.current = map;
-      previousSignature.current = null;
-    }
+    const coordinates = JSON.parse(
+      coordinateSignature,
+    ) as [number, number][];
 
-    if (markers.length === 0) {
-      previousSignature.current = null;
+    if (coordinates.length === 0) {
       return;
     }
 
-    const signature = markers
-      .map(
-        (marker) =>
-          `${marker.scheduleId}:${marker.latitude}:${marker.longitude}`,
-      )
-      .sort()
-      .join("|");
+    if (coordinates.length === 1) {
 
-    if (
-      previousSignature.current === signature
-    ) {
+      const [latitude, longitude] =
+        coordinates[0];
+
+      map.setCenter({
+        lat: latitude,
+        lng: longitude,
+      });
+
+      map.setZoom(
+        SINGLE_POSITION_ZOOM,
+      );
+
       return;
     }
 
     const bounds =
       new google.maps.LatLngBounds();
 
-    markers.forEach((marker) => {
+    for (
+      const [latitude, longitude]
+      of coordinates
+    ) {
+
       bounds.extend({
-        lat: marker.latitude,
-        lng: marker.longitude,
+        lat: latitude,
+        lng: longitude,
       });
-    });
-
-    if (bounds.isEmpty()) {
-      return;
-    }
-
-    previousSignature.current = signature;
-
-    const firstMarker = markers[0];
-
-    const samePosition = markers.every(
-      (marker) =>
-        marker.latitude ===
-          firstMarker.latitude &&
-        marker.longitude ===
-          firstMarker.longitude,
-    );
-
-    if (samePosition) {
-      map.setCenter({
-        lat: firstMarker.latitude,
-        lng: firstMarker.longitude,
-      });
-
-      map.setZoom(15);
-
-      return;
     }
 
     const listener =
@@ -90,23 +103,31 @@ export default function MapBoundsController({
         map,
         "idle",
         () => {
+
           const zoom = map.getZoom();
 
           if (
-            zoom !== undefined &&
-            zoom > 16
+            typeof zoom === "number" &&
+            zoom > MAX_AUTO_ZOOM
           ) {
-            map.setZoom(16);
+
+            map.setZoom(
+              MAX_AUTO_ZOOM,
+            );
           }
         },
       );
 
-    map.fitBounds(bounds, 40);
+    map.fitBounds(
+      bounds,
+      BOUNDS_PADDING,
+    );
 
     return () => {
       listener.remove();
     };
-  }, [map, markers]);
+
+  }, [map, coordinateSignature]);
 
   return null;
 }

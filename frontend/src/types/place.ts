@@ -1,7 +1,13 @@
+
 export type PlaceSource =
   | "google"
   | "manual"
   | "unknown";
+
+export interface PlaceAttribution {
+  provider: string;
+  provider_uri: string | null;
+}
 
 export interface PlaceSearchResult {
   name: string;
@@ -10,6 +16,8 @@ export interface PlaceSearchResult {
   longitude: number | null;
   category: string | null;
   external_place_id: string | null;
+
+  attributions?: PlaceAttribution[];
 }
 
 export type PlaceCreateRequest =

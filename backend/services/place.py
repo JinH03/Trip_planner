@@ -1,3 +1,4 @@
+
 import os
 import time
 
@@ -12,6 +13,10 @@ from backend.models import Place
 from backend.schemas.place import (
     PlaceCreate,
     PlaceSearchResult,
+)
+
+from backend.services.place_attribution import (
+    parse_place_attributions,
 )
 
 from backend.services.place_details import (
@@ -162,7 +167,8 @@ def search_places_service(
         "places.displayName,"
         "places.formattedAddress,"
         "places.location,"
-        "places.primaryType"
+        "places.primaryType,"
+        "places.attributions"
     )
 
     data = request_google_places(
@@ -173,6 +179,7 @@ def search_places_service(
     results = []
 
     for place in data.get("places", [])[:5]:
+
         place_id = place.get("id")
 
         if not place_id:
@@ -180,6 +187,10 @@ def search_places_service(
 
         display_name = place.get("displayName", {})
         location = place.get("location", {})
+
+        attributions = parse_place_attributions(
+            place.get("attributions")
+        )
 
         results.append(
             PlaceSearchResult(
@@ -189,6 +200,7 @@ def search_places_service(
                 longitude=location.get("longitude"),
                 category=place.get("primaryType"),
                 external_place_id=place_id,
+                attributions=attributions,
             )
         )
 

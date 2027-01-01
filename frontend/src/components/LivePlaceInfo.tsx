@@ -1,4 +1,8 @@
+
 "use client";
+
+import PlaceAttribution from
+  "@/components/PlaceAttribution";
 
 import { usePlaceDetails } from
   "@/hooks/usePlaceDetails";
@@ -62,12 +66,12 @@ export default function LivePlaceInfo({
 
   return (
     <div className="space-y-1">
-      <p className="font-semibold text-slate-900">
+      <p className="break-words font-semibold text-slate-900">
         {data.name}
       </p>
 
       {data.address && (
-        <p className="text-sm text-slate-600">
+        <p className="break-words text-sm text-slate-600">
           {data.address}
         </p>
       )}
@@ -78,11 +82,11 @@ export default function LivePlaceInfo({
         </p>
       )}
 
-      {place.source === "google" && (
-        <p className="text-xs text-slate-600">
-          Google Maps
-        </p>
-      )}
+      <PlaceAttribution
+        source={place.source}
+        attributions={data.attributions}
+        className="mt-2"
+      />
     </div>
   );
 }
