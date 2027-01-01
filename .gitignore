@@ -21,3 +21,7 @@ frontend/out/
 frontend/.env*
 !frontend/.env.example
 frontend/*.tsbuildinfo
+
+# Database backups
+backups/
+*.dump

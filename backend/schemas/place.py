@@ -1,6 +1,10 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+
+PlaceSource = Literal["google", "manual", "unknown"]
 
 
 class PlaceCreate(BaseModel):
@@ -25,6 +29,7 @@ class PlaceCreate(BaseModel):
         ge=-180,
         le=180,
     )
+
     category: str | None = Field(
         default=None,
         max_length=100,
@@ -34,45 +39,38 @@ class PlaceCreate(BaseModel):
         default=None,
         max_length=255,
     )
+
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str):
         value = value.strip()
 
         if not value:
-            raise ValueError(
-                "Place name cannot be empty"
-            )
+            raise ValueError("Place name cannot be empty")
 
         return value
 
-class PlaceResponse(BaseModel):
-    id: int
-    name: str
-    address: str | None
-    latitude: float | None = Field(
-        default=None,
-        ge=-90,
-        le=90,
-    )
+    @field_validator("external_place_id")
+    @classmethod
+    def validate_external_place_id(
+        cls,
+        value: str | None,
+    ):
+        if value is None:
+            return None
 
-    longitude: float | None = Field(
-        default=None,
-        ge=-180,
-        le=180,
-    )
-    category: str | None
-    external_place_id: str | None
-    created_at: datetime
+        value = value.strip()
 
-    model_config = {
-        "from_attributes": True
-    }
+        if not value:
+            raise ValueError("Place ID cannot be empty")
+
+        return value
 
 
 class PlaceSearchResult(BaseModel):
     name: str
     address: str | None = None
+
     latitude: float | None = Field(
         default=None,
         ge=-90,
@@ -84,6 +82,20 @@ class PlaceSearchResult(BaseModel):
         ge=-180,
         le=180,
     )
+
     category: str | None = None
     external_place_id: str | None = None
 
+
+class PlaceResponse(PlaceSearchResult):
+    id: int
+    source: PlaceSource = "unknown"
+    created_at: datetime
+
+    model_config = {
+        "from_attributes": True,
+    }
+
+
+class GooglePlaceDetails(PlaceSearchResult):
+    external_place_id: str

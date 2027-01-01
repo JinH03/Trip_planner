@@ -13181,3 +13181,269 @@ npm audit
 - 실제 이동 경로 및 예상 소요 시간 연동
 
 현재 지도 기능은 테스트 데이터 기반 검증을 지원하며, 실제 여행 데이터 연동 구조를 마련하였다. 운영 환경에서의 실제 데이터 표시는 저장 정책 개선 이후 활성화할 예정이다.
+
+
+## Day 45 — Google Places Data Architecture Refactoring
+
+### 개발 목표
+
+- Google Places 콘텐츠의 영구 저장 최소화
+- Google Place ID 기반 장소 참조 구조 구현
+- Place Details API를 활용한 실시간 장소 정보 조회
+- 여행 CRUD와 외부 API 의존성 분리
+- 기존 일정 및 즐겨찾기 관계 유지
+- 변경된 서비스 계약에 맞춘 Regression Test 개선
+
+### 1. 장소 데이터 저장 구조 개선
+
+기존에는 Google Places API에서 반환한 장소 이름, 주소, 좌표, 카테고리를 PostgreSQL에 저장했다.
+
+Day45에서는 외부 장소 콘텐츠의 영구 저장을 최소화하기 위해 Place ID 기반 참조 구조로 변경했다.
+
+| 필드 | Before | After |
+|---|---|---|
+| id | 내부 PK | 내부 PK |
+| name | 실제 장소 이름 | Google 장소 |
+| address | 실제 주소 | NULL |
+| latitude | 실제 위도 | NULL |
+| longitude | 실제 경도 | NULL |
+| category | 실제 카테고리 | NULL |
+| external_place_id | Google Place ID | Google Place ID |
+| source | 없음 | google / manual / unknown |
+
+기존 Place PK를 유지하여 Schedule 및 FavoritePlace의 외래 키 관계를 변경하지 않고 저장 구조를 개선했다.
+
+### 2. Alembic Migration
+
+Place 모델에 데이터 출처를 구분하는 source 컬럼을 추가했다.
+
+- google: Google Places 기반 장소
+- manual: 직접 관리하는 장소
+- unknown: 출처가 확인되지 않은 기존 장소
+
+기존 external_place_id를 기준으로 레거시 장소의 출처를 잠정적으로 분류했다.
+
+Migration 적용 전 PostgreSQL 백업을 생성하고, 백업 파일이 Git에 포함되지 않도록 .gitignore를 설정했다.
+
+### 3. Place Details API
+
+새로운 장소 상세 조회 API를 구현했다.
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | /places/search | 실시간 장소 검색 |
+| POST | /places | 장소 참조 생성 |
+| GET | /places/details | Google Place ID 기반 상세 조회 |
+
+주요 구현 사항:
+
+- JWT 인증 적용
+- Redis 기반 Rate Limiting 유지
+- Google Place ID 유효성 검증
+- 외부 API Timeout 처리
+- HTTP 오류 상태별 예외 처리
+- 일시적 장애에 대한 Retry 및 Exponential Backoff
+- 기존 Place ID 참조 재사용
+
+### 4. Redis 장소 콘텐츠 캐싱 제거
+
+기존 장소 검색 결과 캐싱 로직을 제거했다.
+
+- 장소 검색 결과 Redis 저장 제거
+- Cache Key 생성 함수 제거
+- 장소 콘텐츠 TTL 제거
+- 동일 검색어에 대한 실시간 API 조회
+- 기존 Rate Limiting 기능 유지
+
+Redis 전체를 제거하지 않고 장소 콘텐츠 캐싱에 해당하는 기능만 분리했다.
+
+### 5. 여행 CRUD와 외부 API 의존성 분리
+
+기존에는 여행 생성 및 수정 과정에서 Google API를 호출하여 목적지 좌표를 조회하고 저장했다.
+
+변경 이후에는 여행 생성과 수정 시 외부 API를 호출하지 않는다.
+
+**변경된 처리 흐름**
+
+1. 사용자가 여행을 생성한다.
+2. PostgreSQL에 여행 기본 정보를 저장한다.
+3. 사용자가 여행 내 장소 검색을 요청한다.
+4. 필요한 경우 목적지 좌표를 실시간으로 조회한다.
+5. 목적지 기반 장소 검색을 실행한다.
+6. 검색에 사용한 신규 좌표를 영구 저장하지 않는다.
+
+이를 통해 여행 CRUD가 Google Places API 장애에 직접 의존하지 않도록 개선했다.
+
+### 6. 일정 및 즐겨찾기 연동
+
+Schedule과 FavoritePlace는 기존 Place PK를 참조하는 구조를 유지했다.
+
+일정 생성 및 수정 시 place_id가 존재하면 별도의 place 문자열을 저장하지 않도록 Backend Service를 개선했다.
+
+- 연결된 장소 이름의 중복 저장 방지
+- 직접 입력 장소와 외부 장소 참조 분리
+- 일정 삭제 시 Place 데이터 유지
+- 즐겨찾기 삭제 시 다른 사용자 관계 유지
+- 사용자별 즐겨찾기 데이터 격리
+
+### 7. Frontend 실시간 장소 정보 조회
+
+Next.js Frontend에서 저장된 장소 참조를 기반으로 실제 장소 정보를 조회하도록 변경했다.
+
+| File | Responsibility |
+|---|---|
+| LivePlaceInfo.tsx | 실시간 장소 정보 표시 |
+| usePlaceDetails.ts | 장소 상세 조회 상태 관리 |
+| place-requests.ts | 진행 중인 동일 요청 중복 방지 |
+| useFavoriteSearch.ts | 실시간 장소 정보 기반 즐겨찾기 검색 |
+| useTripMapMarkers.ts | 실시간 장소 좌표 기반 마커 생성 |
+| TripDetailMap.tsx | 여행 지도 데이터 연동 |
+| FavoriteCard.tsx | 즐겨찾기 장소 표시 |
+| SchedulePlaceInfo.tsx | 일정 장소 정보 표시 |
+| FavoritePlacePicker.tsx | 즐겨찾기 장소 선택 |
+
+주요 구현 사항:
+
+- Custom Hook 기반 관심사 분리
+- 진행 중인 Promise 재사용
+- 완료된 장소 응답의 별도 영구 캐싱 미적용
+- Batch 단위 상세 정보 요청
+- Loading / Error / Retry 상태 처리
+- 비동기 요청 결과의 컴포넌트 상태 반영 제어
+- 기존 Google Maps 연동 구조 유지
+
+### 8. Regression Test 개선
+
+서비스 구조 변경 이후 기존 테스트에서 24개의 실패가 발생했다.
+
+초기 테스트 결과:
+
+- Total: 129
+- Passed: 105
+- Failed: 24
+
+주요 실패 원인:
+
+- 장소 생성 API의 JWT 인증 누락
+- 제거된 Redis Cache 함수 참조
+- 기존 목적지 좌표 저장 정책에 대한 Assertion
+- 변경된 외부 API 의존성과 Mock 불일치
+
+수정한 테스트 파일:
+
+- tests/conftest.py
+- tests/test_place.py
+- tests/test_favorite.py
+- tests/test_schedule.py
+- tests/test_trip.py
+- tests/test_redis_integration.py
+
+새로운 서비스 계약에 맞춰 인증, 장소 참조 저장, 외부 API Mock, 사용자 격리, 실시간 조회 및 데이터 비저장 테스트를 개선했다.
+
+### 9. Troubleshooting
+
+#### Issue 1 — Pytest Collection ImportError
+
+Problem:
+
+    ImportError: cannot import name 'make_place_cache_key'
+
+Cause:
+
+Redis 장소 캐싱을 제거했지만 기존 테스트에서 삭제된 함수를 참조하고 있었다.
+
+Solution:
+
+- 제거된 Cache 관련 테스트 의존성 수정
+- 중복 Pytest Fixture 통합
+- Redis 연결 테스트 유지
+- 장소 검색 결과 비캐싱 테스트 추가
+
+#### Issue 2 — HTTP 401 Unauthorized
+
+Problem:
+
+기존 장소 생성 테스트에서 HTTP 201 대신 HTTP 401이 반환되었다.
+
+Cause:
+
+장소 생성 API에 JWT 인증이 추가되었지만 기존 테스트 요청에는 Authorization Header가 없었다.
+
+Solution:
+
+- 테스트용 JWT 인증 헤더 적용
+- Google Place Details 공통 Mock Fixture 구현
+- 인증 실패 케이스 별도 검증
+
+#### Issue 3 — Destination Coordinate Assertion Failure
+
+Problem:
+
+기존 테스트에서 목적지 좌표가 NULL로 반환되어 Assertion이 실패했다.
+
+Cause:
+
+여행 생성 및 수정 시 목적지 좌표를 영구 저장하지 않는 구조로 변경되었다.
+
+Solution:
+
+- 목적지 좌표 비저장 테스트 구현
+- SQLAlchemy를 통한 실제 테스트 DB 저장 상태 검증
+- 여행 CRUD에서 외부 API가 호출되지 않는지 검증
+
+### 10. Validation
+
+| Validation | Status |
+|---|---|
+| Python Compile | Passed |
+| Alembic Schema Check | Passed |
+| Redis Legacy Place Cache Scan | No matching keys |
+| Backend Regression Test | Passed — local execution |
+| Frontend ESLint | Final verification pending |
+| TypeScript Check | Final verification pending |
+| Production Build | Final verification pending |
+| Browser Integration Test | Final verification pending |
+| Google Maps Policy Review | Pending |
+
+### 11. Feature Flag
+
+실제 여행 상세 지도 기능은 추가 정책 검토가 완료될 때까지 비활성화한다.
+
+    NEXT_PUBLIC_TRIP_MAP_ENABLED=false
+
+지도 테스트 페이지에서는 테스트용 데이터를 사용한다.
+
+### 12. Trade-offs & Future Improvements
+
+- 실시간 조회 증가에 따른 외부 API 비용 및 응답 지연 관리
+- 전역 API 요청 동시성 제한 개선
+- Google Place ID 동시 생성 시 중복 방지 강화
+- 사용자 세션 변경에 따른 비동기 응답 처리 개선
+- Google Maps 및 제3자 Attribution 요구사항 검토
+- 기존 목적지 좌표 데이터의 처리 정책 확정
+- 실제 여행 지도 Feature Flag 활성화 전 최종 검증
+
+기존 목적지 좌표 데이터 1건은 삭제하지 않고 유지했다. 현재 변경은 외부 콘텐츠 저장 최소화를 위한 기술적 개선이며, Google Maps Platform 이용 정책에 대한 최종 준수 검증을 의미하지 않는다.
+
+### 13. Today I Learned
+
+- External API Dependency Management
+- Reference-based Data Architecture
+- Data Provenance
+- Data Minimization
+- Database Migration & Backup
+- Regression Testing
+- Pytest Fixture & Mock
+- Test Isolation
+- Exponential Backoff
+- Promise Deduplication
+- React Custom Hooks
+- Batch Request Processing
+- Feature Flag
+- Backward Compatibility
+
+### Day45 Summary
+
+Google Places 콘텐츠를 직접 저장하는 구조에서 Place ID 기반 참조 및 실시간 조회 구조로 리팩토링했다.
+
+기존 데이터베이스 관계를 유지하면서 외부 API 의존성을 분리하고, 변경된 서비스 계약에 맞춰 회귀 테스트를 개선했다.

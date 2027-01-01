@@ -337,6 +337,13 @@ class Place(Base):
         index=True,
     )
 
+    source: Mapped[str] = mapped_column(
+        String(20),
+        default="unknown",
+        server_default="unknown",
+        nullable=False,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         default=utc_now,

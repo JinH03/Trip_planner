@@ -1,6 +1,81 @@
 from unittest.mock import patch
-from fastapi import HTTPException
+
+import httpx
+import pytest
+
+from backend.models import Trip
 from backend.services import place as place_service
+
+
+# ==========================================
+# 공통 테스트 Helper
+# ==========================================
+
+
+def make_trip_data(**overrides):
+    data = {
+        "title": "오사카 여행",
+        "destination": "오사카",
+        "start_date": "2026-10-10",
+        "end_date": "2026-10-12",
+    }
+
+    data.update(overrides)
+
+    return data
+
+
+def create_test_trip(
+    client,
+    auth_headers,
+    **overrides,
+):
+    response = client.post(
+        "/trips",
+        headers=auth_headers,
+        json=make_trip_data(**overrides),
+    )
+
+    assert response.status_code == 201
+
+    return response.json()
+
+
+def get_trip_detail(
+    client,
+    auth_headers,
+    trip_id,
+    sort_by="manual",
+):
+    response = client.get(
+        f"/trips/{trip_id}/detail",
+        headers=auth_headers,
+        params={"sort_by": sort_by},
+    )
+
+    assert response.status_code == 200
+
+    return response.json()
+
+
+def assert_no_destination_coordinates(data):
+    assert data["destination_latitude"] is None
+    assert data["destination_longitude"] is None
+
+
+def assert_no_stored_coordinates(db, trip_id):
+    db.expire_all()
+
+    trip = db.get(Trip, trip_id)
+
+    assert trip is not None
+    assert trip.destination_latitude is None
+    assert trip.destination_longitude is None
+
+
+# ==========================================
+# 인증 및 여행 CRUD
+# ==========================================
 
 
 def test_get_trips_without_token(client):
@@ -9,164 +84,241 @@ def test_get_trips_without_token(client):
     assert response.status_code == 401
 
 
-def test_create_trip(client, auth_headers):
+def test_create_trip_without_token(client):
     response = client.post(
         "/trips",
-        headers=auth_headers,
-        json={
-            "title": "오사카 여행",
-            "destination": "오사카",
-            "start_date": "2026-10-10",
-            "end_date": "2026-10-12",
-        },
+        json=make_trip_data(),
     )
 
-    assert response.status_code == 201
+    assert response.status_code == 401
 
-    data = response.json()
+
+def test_create_trip(client, auth_headers):
+    data = create_test_trip(
+        client,
+        auth_headers,
+    )
 
     assert data["title"] == "오사카 여행"
     assert data["destination"] == "오사카"
     assert data["start_date"] == "2026-10-10"
     assert data["end_date"] == "2026-10-12"
 
+    assert_no_destination_coordinates(data)
+
+
+def test_get_trips(client, auth_headers):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    response = client.get(
+        "/trips",
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert len(data) == 1
+    assert data[0]["id"] == trip["id"]
+
+
+def test_get_trip(client, auth_headers):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    response = client.get(
+        f"/trips/{trip['id']}",
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == trip["id"]
+
+
+def test_delete_trip(client, auth_headers):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    trip_id = trip["id"]
+
+    response = client.delete(
+        f"/trips/{trip_id}",
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 204
+
+    response = client.get(
+        f"/trips/{trip_id}",
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 404
+
+
+# ==========================================
+# 여행 날짜 자동 생성 및 변경
+# ==========================================
+
 
 def test_create_trip_creates_trip_days(
     client,
     auth_headers,
 ):
-    create_response = client.post(
-        "/trips",
-        headers=auth_headers,
-        json={
-            "title": "도쿄 여행",
-            "destination": "도쿄",
-            "start_date": "2026-10-10",
-            "end_date": "2026-10-12",
-        },
+    trip = create_test_trip(
+        client,
+        auth_headers,
+        title="도쿄 여행",
+        destination="도쿄",
     )
 
-    assert create_response.status_code == 201
-
-    trip_id = create_response.json()["id"]
-    detail_response = client.get(
-        f"/trips/{trip_id}/detail",
-        headers=auth_headers,
+    detail = get_trip_detail(
+        client,
+        auth_headers,
+        trip["id"],
     )
 
-    assert detail_response.status_code == 200
+    days = detail["days"]
 
-    data = detail_response.json()
-    assert len(data["days"]) == 3
+    assert len(days) == 3
 
-    assert data["days"][0]["day_number"] == 1
-    assert data["days"][0]["date"] == "2026-10-10"
+    assert [day["day_number"] for day in days] == [
+        1, 2, 3
+    ]
 
-    assert data["days"][1]["day_number"] == 2
-    assert data["days"][1]["date"] == "2026-10-11"
+    assert [day["date"] for day in days] == [
+        "2026-10-10",
+        "2026-10-11",
+        "2026-10-12",
+    ]
 
-    assert data["days"][2]["day_number"] == 3
-    assert data["days"][2]["date"] == "2026-10-12"
+
+def test_create_single_day_trip(
+    client,
+    auth_headers,
+):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+        end_date="2026-10-10",
+    )
+
+    detail = get_trip_detail(
+        client,
+        auth_headers,
+        trip["id"],
+    )
+
+    assert len(detail["days"]) == 1
+    assert detail["days"][0]["day_number"] == 1
+    assert detail["days"][0]["date"] == "2026-10-10"
 
 
 def test_update_trip_expands_trip_days(
     client,
     auth_headers,
 ):
-    create_response = client.post(
-        "/trips",
-        headers=auth_headers,
-        json={
-            "title": "부산 여행",
-            "destination": "부산",
-            "start_date": "2026-10-10",
-            "end_date": "2026-10-11",
-        },
+    trip = create_test_trip(
+        client,
+        auth_headers,
+        title="부산 여행",
+        destination="부산",
+        end_date="2026-10-11",
     )
 
-    assert create_response.status_code == 201
+    trip_id = trip["id"]
 
-    trip_id = create_response.json()["id"]
-    update_response = client.put(
+    response = client.put(
         f"/trips/{trip_id}",
         headers=auth_headers,
-        json={
-            "title": "부산 여행 수정",
-            "destination": "부산",
-            "start_date": "2026-10-10",
-            "end_date": "2026-10-13",
-        },
+        json=make_trip_data(
+            title="부산 여행 수정",
+            destination="부산",
+            end_date="2026-10-13",
+        ),
     )
 
-    assert update_response.status_code == 200
-    detail_response = client.get(
-        f"/trips/{trip_id}/detail",
-        headers=auth_headers,
+    assert response.status_code == 200
+
+    detail = get_trip_detail(
+        client,
+        auth_headers,
+        trip_id,
     )
 
-    assert detail_response.status_code == 200
+    days = detail["days"]
 
-    data = detail_response.json()
-    assert len(data["days"]) == 4
+    assert len(days) == 4
 
-    assert data["days"][0]["day_number"] == 1
-    assert data["days"][0]["date"] == "2026-10-10"
+    assert [day["day_number"] for day in days] == [
+        1, 2, 3, 4
+    ]
 
-    assert data["days"][1]["day_number"] == 2
-    assert data["days"][1]["date"] == "2026-10-11"
-
-    assert data["days"][2]["day_number"] == 3
-    assert data["days"][2]["date"] == "2026-10-12"
-
-    assert data["days"][3]["day_number"] == 4
-    assert data["days"][3]["date"] == "2026-10-13"
+    assert [day["date"] for day in days] == [
+        "2026-10-10",
+        "2026-10-11",
+        "2026-10-12",
+        "2026-10-13",
+    ]
 
 
 def test_update_trip_shrinks_trip_days(
     client,
     auth_headers,
 ):
-    create_response = client.post(
-        "/trips",
-        headers=auth_headers,
-        json={
-            "title": "제주 여행",
-            "destination": "제주",
-            "start_date": "2026-10-10",
-            "end_date": "2026-10-13",
-        },
+    trip = create_test_trip(
+        client,
+        auth_headers,
+        title="제주 여행",
+        destination="제주",
+        end_date="2026-10-13",
     )
 
-    assert create_response.status_code == 201
+    trip_id = trip["id"]
 
-    trip_id = create_response.json()["id"]
-    update_response = client.put(
+    response = client.put(
         f"/trips/{trip_id}",
         headers=auth_headers,
-        json={
-            "title": "제주 여행",
-            "destination": "제주",
-            "start_date": "2026-10-10",
-            "end_date": "2026-10-11",
-        },
+        json=make_trip_data(
+            title="제주 여행",
+            destination="제주",
+            end_date="2026-10-11",
+        ),
     )
 
-    assert update_response.status_code == 200
-    detail_response = client.get(
-        f"/trips/{trip_id}/detail",
-        headers=auth_headers,
+    assert response.status_code == 200
+
+    detail = get_trip_detail(
+        client,
+        auth_headers,
+        trip_id,
     )
 
-    assert detail_response.status_code == 200
+    days = detail["days"]
 
-    data = detail_response.json()
-    assert len(data["days"]) == 2
+    assert len(days) == 2
 
-    assert data["days"][0]["day_number"] == 1
-    assert data["days"][0]["date"] == "2026-10-10"
+    assert [day["day_number"] for day in days] == [
+        1, 2
+    ]
 
-    assert data["days"][1]["day_number"] == 2
-    assert data["days"][1]["date"] == "2026-10-11"
+    assert [day["date"] for day in days] == [
+        "2026-10-10",
+        "2026-10-11",
+    ]
+
+
+# ==========================================
+# 입력값 검증
+# ==========================================
 
 
 def test_create_trip_with_blank_title(
@@ -176,12 +328,7 @@ def test_create_trip_with_blank_title(
     response = client.post(
         "/trips",
         headers=auth_headers,
-        json={
-            "title": "     ",
-            "destination": "오사카",
-            "start_date": "2026-10-10",
-            "end_date": "2026-10-12",
-        },
+        json=make_trip_data(title="   "),
     )
 
     assert response.status_code == 422
@@ -194,12 +341,7 @@ def test_create_trip_with_blank_destination(
     response = client.post(
         "/trips",
         headers=auth_headers,
-        json={
-            "title": "오사카 여행",
-            "destination": "     ",
-            "start_date": "2026-10-10",
-            "end_date": "2026-10-12",
-        },
+        json=make_trip_data(destination="   "),
     )
 
     assert response.status_code == 422
@@ -212,12 +354,7 @@ def test_create_trip_with_too_long_title(
     response = client.post(
         "/trips",
         headers=auth_headers,
-        json={
-            "title": "가" * 201,
-            "destination": "오사카",
-            "start_date": "2026-10-10",
-            "end_date": "2026-10-12",
-        },
+        json=make_trip_data(title="가" * 201),
     )
 
     assert response.status_code == 422
@@ -230,68 +367,311 @@ def test_create_trip_with_invalid_date_range(
     response = client.post(
         "/trips",
         headers=auth_headers,
-        json={
-            "title": "오사카 여행",
-            "destination": "오사카",
-            "start_date": "2026-10-12",
-            "end_date": "2026-10-10",
-        },
+        json=make_trip_data(
+            start_date="2026-10-12",
+            end_date="2026-10-10",
+        ),
     )
 
     assert response.status_code == 400
 
+
+# ==========================================
+# Day45 목적지 좌표 저장 정책
+# ==========================================
+
+
 @patch("backend.services.place.httpx.post")
-def test_search_places_with_trip_id_uses_saved_coordinates(
+def test_create_trip_does_not_store_destination_coordinates(
+    mock_post,
+    client,
+    db,
+    auth_headers,
+):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    assert_no_destination_coordinates(trip)
+
+    assert_no_stored_coordinates(
+        db,
+        trip["id"],
+    )
+
+    # 여행 생성 시 Google API를 호출하지 않는다.
+    mock_post.assert_not_called()
+
+
+@patch("backend.services.place.httpx.post")
+def test_update_trip_does_not_store_destination_coordinates(
+    mock_post,
+    client,
+    db,
+    auth_headers,
+):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    trip_id = trip["id"]
+
+    response = client.put(
+        f"/trips/{trip_id}",
+        headers=auth_headers,
+        json=make_trip_data(
+            title="도쿄 여행",
+            destination="도쿄",
+        ),
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["destination"] == "도쿄"
+
+    assert_no_destination_coordinates(data)
+
+    assert_no_stored_coordinates(
+        db,
+        trip_id,
+    )
+
+    mock_post.assert_not_called()
+
+
+@patch("backend.services.place.httpx.post")
+def test_update_trip_with_unchanged_destination(
+    mock_post,
+    client,
+    db,
+    auth_headers,
+):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    trip_id = trip["id"]
+
+    response = client.put(
+        f"/trips/{trip_id}",
+        headers=auth_headers,
+        json=make_trip_data(
+            title="오사카 여행 수정",
+            end_date="2026-10-13",
+        ),
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["destination"] == "오사카"
+    assert data["title"] == "오사카 여행 수정"
+
+    assert_no_destination_coordinates(data)
+
+    assert_no_stored_coordinates(
+        db,
+        trip_id,
+    )
+
+    mock_post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "destination",
+    ["오사카", "도쿄"],
+)
+@patch("backend.services.place.httpx.post")
+def test_update_trip_clears_legacy_coordinates(
+    mock_post,
+    client,
+    db,
+    auth_headers,
+    destination,
+):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    trip_id = trip["id"]
+
+    # 이전 버전에서 저장한 좌표를
+    # SQLite 테스트 DB에 재현한다.
+
+    stored_trip = db.get(Trip, trip_id)
+
+    stored_trip.destination_latitude = 34.6937
+    stored_trip.destination_longitude = 135.5023
+
+    db.commit()
+
+    response = client.put(
+        f"/trips/{trip_id}",
+        headers=auth_headers,
+        json=make_trip_data(
+            destination=destination,
+        ),
+    )
+
+    assert response.status_code == 200
+
+    assert_no_destination_coordinates(
+        response.json()
+    )
+
+    assert_no_stored_coordinates(
+        db,
+        trip_id,
+    )
+
+    mock_post.assert_not_called()
+
+
+# ==========================================
+# 외부 API 장애와 여행 CRUD 분리
+# ==========================================
+
+
+@patch("backend.services.place.httpx.post")
+def test_create_trip_when_google_api_fails(
     mock_post,
     client,
     auth_headers,
 ):
-    # Trip 생성 시 destination 좌표 조회용 응답
+    mock_post.side_effect = httpx.ConnectError(
+        "Google Places API unavailable"
+    )
+
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    assert_no_destination_coordinates(trip)
+
+    # Google API가 장애 상태여도
+    # 여행 생성은 외부 API에 의존하지 않는다.
+
+    mock_post.assert_not_called()
+
+
+@patch("backend.services.place.httpx.post")
+def test_update_trip_when_google_api_fails(
+    mock_post,
+    client,
+    auth_headers,
+):
+    mock_post.side_effect = httpx.ConnectError(
+        "Google Places API unavailable"
+    )
+
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    trip_id = trip["id"]
+
+    response = client.put(
+        f"/trips/{trip_id}",
+        headers=auth_headers,
+        json=make_trip_data(
+            title="일본 여행 수정",
+            destination="도쿄",
+        ),
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["destination"] == "도쿄"
+
+    assert_no_destination_coordinates(data)
+
+    detail = get_trip_detail(
+        client,
+        auth_headers,
+        trip_id,
+    )
+
+    assert detail["destination"] == "도쿄"
+
+    mock_post.assert_not_called()
+
+
+# ==========================================
+# 실시간 목적지 좌표 조회
+# ==========================================
+
+
+def make_destination_response():
+    return {
+        "places": [
+            {
+                "location": {
+                    "latitude": 34.6937,
+                    "longitude": 135.5023,
+                }
+            }
+        ]
+    }
+
+
+def make_search_response():
+    return {
+        "places": [
+            {
+                "id": "test-starbucks-osaka",
+                "formattedAddress": "Osaka, Japan",
+                "location": {
+                    "latitude": 34.7000,
+                    "longitude": 135.5000,
+                },
+                "displayName": {
+                    "text": "스타벅스 오사카",
+                    "languageCode": "ko",
+                },
+                "primaryType": "coffee_shop",
+            }
+        ]
+    }
+
+
+def make_http_response(data, status_code=200):
+    request = httpx.Request(
+        "POST",
+        "https://places.googleapis.com/v1/places:searchText",
+    )
+
+    return httpx.Response(
+        status_code=status_code,
+        request=request,
+        json=data,
+    )
+
+
+@patch("backend.services.place.httpx.post")
+def test_search_places_with_trip_id_resolves_live_coordinates(
+    mock_post,
+    client,
+    db,
+    auth_headers,
+):
     mock_post.side_effect = [
-        type(
-            "MockResponse",
-            (),
-            {
-                "status_code": 200,
-                "raise_for_status": lambda self: None,
-                "json": lambda self: {
-                    "places": [
-                        {
-                            "location": {
-                                "latitude": 34.6937,
-                                "longitude": 135.5023,
-                            }
-                        }
-                    ]
-                },
-            },
-        )(),
-        # 실제 장소 검색 응답
-        type(
-            "MockResponse",
-            (),
-            {
-                "status_code": 200,
-                "raise_for_status": lambda self: None,
-                "json": lambda self: {
-                    "places": [
-                        {
-                            "id": "test-starbucks-osaka",
-                            "formattedAddress": "Osaka, Japan",
-                            "location": {
-                                "latitude": 34.7000,
-                                "longitude": 135.5000,
-                            },
-                            "displayName": {
-                                "text": "스타벅스 오사카",
-                                "languageCode": "ko",
-                            },
-                            "primaryType": "coffee_shop",
-                        }
-                    ]
-                },
-            },
-        )(),
+        make_http_response(
+            make_destination_response()
+        ),
+        make_http_response(
+            make_search_response()
+        ),
     ]
 
     with patch.object(
@@ -299,27 +679,20 @@ def test_search_places_with_trip_id_uses_saved_coordinates(
         "GOOGLE_PLACES_API_KEY",
         "test-api-key",
     ):
-        trip_response = client.post(
-            "/trips",
-            headers=auth_headers,
-            json={
-                "title": "오사카 여행",
-                "destination": "오사카",
-                "start_date": "2026-10-20",
-                "end_date": "2026-10-21",
-            },
+        trip = create_test_trip(
+            client,
+            auth_headers,
         )
 
-        assert trip_response.status_code == 201
-
-        trip_id = trip_response.json()["id"]
+        # 여행 생성 시에는 외부 API 호출이 없다.
+        mock_post.assert_not_called()
 
         response = client.get(
             "/places/search",
             headers=auth_headers,
             params={
                 "query": "스타벅스",
-                "trip_id": trip_id,
+                "trip_id": trip["id"],
             },
         )
 
@@ -332,340 +705,280 @@ def test_search_places_with_trip_id_uses_saved_coordinates(
 
     assert mock_post.call_count == 2
 
-    # 1번째 호출 = Trip 생성 시 목적지 좌표 조회
-    first_call = mock_post.call_args_list[0]
-    first_body = first_call.kwargs["json"]
+    # 첫 번째 호출:
+    # 장소 검색 시점에 목적지 좌표 조회
+
+    first_body = (
+        mock_post.call_args_list[0].kwargs["json"]
+    )
 
     assert first_body["textQuery"] == "오사카"
     assert first_body["pageSize"] == 1
 
-    # 2번째 호출 = 장소 검색
-    second_call = mock_post.call_args_list[1]
-    second_body = second_call.kwargs["json"]
+    # 두 번째 호출:
+    # 목적지 좌표 기반 장소 검색
+
+    second_body = (
+        mock_post.call_args_list[1].kwargs["json"]
+    )
 
     assert second_body["textQuery"] == "스타벅스"
 
-    assert (
-        second_body["locationBias"]["circle"]["center"]["latitude"]
-        == 34.6937
+    center = second_body[
+        "locationBias"
+    ]["circle"]["center"]
+
+    assert center["latitude"] == 34.6937
+    assert center["longitude"] == 135.5023
+
+    # 검색에 사용한 좌표는 DB에 저장하지 않는다.
+
+    assert_no_stored_coordinates(
+        db,
+        trip["id"],
     )
 
-    assert (
-        second_body["locationBias"]["circle"]["center"]["longitude"]
-        == 135.5023
-    )
 
 @patch("backend.services.place.httpx.post")
-def test_create_trip_saves_destination_coordinates(
+def test_search_places_with_explicit_coordinates(
     mock_post,
     client,
+    db,
     auth_headers,
 ):
-    mock_post.return_value.status_code = 200
-    mock_post.return_value.raise_for_status.return_value = None
-    mock_post.return_value.json.return_value = {
-        "places": [
-            {
-                "location": {
-                    "latitude": 34.6937,
-                    "longitude": 135.5023,
-                }
-            }
-        ]
-    }
+    mock_post.return_value = make_http_response(
+        make_search_response()
+    )
 
     with patch.object(
         place_service,
         "GOOGLE_PLACES_API_KEY",
         "test-api-key",
     ):
-        response = client.post(
-            "/trips",
+        trip = create_test_trip(
+            client,
+            auth_headers,
+        )
+
+        response = client.get(
+            "/places/search",
             headers=auth_headers,
-            json={
-                "title": "오사카 여행",
-                "destination": "오사카",
-                "start_date": "2026-10-20",
-                "end_date": "2026-10-21",
+            params={
+                "query": "스타벅스",
+                "trip_id": trip["id"],
+                "latitude": 34.7000,
+                "longitude": 135.5000,
             },
         )
 
-    assert response.status_code == 201
+    assert response.status_code == 200
 
-    data = response.json()
-
-    assert data["destination"] == "오사카"
-    assert data["destination_latitude"] == 34.6937
-    assert data["destination_longitude"] == 135.5023
+    # 좌표를 직접 전달했으므로
+    # 별도의 목적지 좌표 조회가 필요하지 않다.
 
     assert mock_post.call_count == 1
 
-    _, kwargs = mock_post.call_args
-    body = kwargs["json"]
+    body = mock_post.call_args.kwargs["json"]
 
-    assert body["textQuery"] == "오사카"
-    assert body["pageSize"] == 1
+    center = body[
+        "locationBias"
+    ]["circle"]["center"]
+
+    assert center["latitude"] == 34.7000
+    assert center["longitude"] == 135.5000
+
+    assert_no_stored_coordinates(
+        db,
+        trip["id"],
+    )
+
 
 @patch("backend.services.place.httpx.post")
-def test_update_trip_refreshes_destination_coordinates(
+def test_search_places_when_destination_has_no_coordinates(
     mock_post,
     client,
     auth_headers,
 ):
     mock_post.side_effect = [
-        type(
-            "MockResponse",
-            (),
-            {
-                "status_code": 200,
-                "raise_for_status": lambda self: None,
-                "json": lambda self: {
-                    "places": [
-                        {
-                            "location": {
-                                "latitude": 34.6937,
-                                "longitude": 135.5023,
-                            }
-                        }
-                    ]
-                },
-            },
-        )(),
-        type(
-            "MockResponse",
-            (),
-            {
-                "status_code": 200,
-                "raise_for_status": lambda self: None,
-                "json": lambda self: {
-                    "places": [
-                        {
-                            "location": {
-                                "latitude": 35.6762,
-                                "longitude": 139.6503,
-                            }
-                        }
-                    ]
-                },
-            },
-        )(),
-    ]
-
-    with patch.object(
-        place_service,
-        "GOOGLE_PLACES_API_KEY",
-        "test-api-key",
-    ):
-        create_response = client.post(
-            "/trips",
-            headers=auth_headers,
-            json={
-                "title": "일본 여행",
-                "destination": "오사카",
-                "start_date": "2026-10-20",
-                "end_date": "2026-10-21",
-            },
-        )
-
-        assert create_response.status_code == 201
-
-        trip_id = create_response.json()["id"]
-
-        update_response = client.put(
-            f"/trips/{trip_id}",
-            headers=auth_headers,
-            json={
-                "title": "일본 여행",
-                "destination": "도쿄",
-                "start_date": "2026-10-20",
-                "end_date": "2026-10-21",
-            },
-        )
-
-    assert update_response.status_code == 200
-
-    data = update_response.json()
-
-    assert data["destination"] == "도쿄"
-    assert data["destination_latitude"] == 35.6762
-    assert data["destination_longitude"] == 139.6503
-
-    assert mock_post.call_count == 2
-
-
-@patch("backend.services.place.httpx.post")
-def test_update_trip_does_not_refresh_coordinates_when_destination_unchanged(
-    mock_post,
-    client,
-    auth_headers,
-):
-    mock_post.return_value.status_code = 200
-    mock_post.return_value.raise_for_status.return_value = None
-    mock_post.return_value.json.return_value = {
-        "places": [
-            {
-                "location": {
-                    "latitude": 34.6937,
-                    "longitude": 135.5023,
-                }
-            }
-        ]
-    }
-
-    with patch.object(
-        place_service,
-        "GOOGLE_PLACES_API_KEY",
-        "test-api-key",
-    ):
-        create_response = client.post(
-            "/trips",
-            headers=auth_headers,
-            json={
-                "title": "오사카 여행",
-                "destination": "오사카",
-                "start_date": "2026-10-20",
-                "end_date": "2026-10-21",
-            },
-        )
-
-        assert create_response.status_code == 201
-
-        trip_id = create_response.json()["id"]
-
-        calls_before_update = mock_post.call_count
-
-        update_response = client.put(
-            f"/trips/{trip_id}",
-            headers=auth_headers,
-            json={
-                "title": "오사카 여행 수정",
-                "destination": "오사카",
-                "start_date": "2026-10-20",
-                "end_date": "2026-10-22",
-            },
-        )
-
-    assert update_response.status_code == 200
-
-    assert mock_post.call_count == calls_before_update
-
-
-@patch("backend.services.trip.resolve_destination_coordinates")
-def test_create_trip_when_google_api_fails(
-    mock_resolve,
-    client,
-    auth_headers,
-):
-    mock_resolve.side_effect = HTTPException( 
-        status_code=502,
-        detail="Google Places API request failed",
-    )
-
-    response = client.post(
-        "/trips",
-        headers=auth_headers,
-        json={
-            "title": "오사카 여행",
-            "destination": "오사카",
-            "start_date": "2026-10-20",
-            "end_date": "2026-10-21",
-        },
-    )
-
-    assert response.status_code == 201
-
-    data = response.json()
-
-    assert data["destination_latitude"] is None
-    assert data["destination_longitude"] is None
-
-@patch("backend.services.trip.resolve_destination_coordinates")
-def test_update_trip_when_google_api_fails(
-    mock_resolve,
-    client,
-    auth_headers,
-):
-
-    mock_resolve.side_effect = [
-        (34.6937, 135.5023),
-        HTTPException(
-            status_code=502,
-            detail="Failed to resolve trip destination",
+        make_http_response({"places": []}),
+        make_http_response(
+            make_search_response()
         ),
     ]
 
-    create_response = client.post(
+    with patch.object(
+        place_service,
+        "GOOGLE_PLACES_API_KEY",
+        "test-api-key",
+    ):
+        trip = create_test_trip(
+            client,
+            auth_headers,
+        )
+
+        response = client.get(
+            "/places/search",
+            headers=auth_headers,
+            params={
+                "query": "스타벅스",
+                "trip_id": trip["id"],
+            },
+        )
+
+    assert response.status_code == 200
+
+    assert len(response.json()) == 1
+    assert mock_post.call_count == 2
+
+    search_body = (
+        mock_post.call_args_list[1].kwargs["json"]
+    )
+
+    assert "locationBias" not in search_body
+
+
+# ==========================================
+# 사용자 데이터 격리
+# ==========================================
+
+
+def test_trip_user_isolation(
+    client,
+    auth_headers,
+    second_auth_headers,
+):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    trip_id = trip["id"]
+
+    response = client.get(
         "/trips",
-        headers=auth_headers,
-        json={
-            "title": "일본 여행",
-            "destination": "오사카",
-            "start_date": "2026-10-20",
-            "end_date": "2026-10-21",
-        },
+        headers=second_auth_headers,
     )
 
-    assert create_response.status_code == 201
+    assert response.status_code == 200
+    assert response.json() == []
 
-    trip_id = create_response.json()["id"]
-
-    update_response = client.put(
+    response = client.get(
         f"/trips/{trip_id}",
+        headers=second_auth_headers,
+    )
+
+    assert response.status_code == 404
+
+
+def test_other_user_cannot_update_trip(
+    client,
+    auth_headers,
+    second_auth_headers,
+):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    response = client.put(
+        f"/trips/{trip['id']}",
+        headers=second_auth_headers,
+        json=make_trip_data(
+            title="다른 사용자 수정 요청",
+        ),
+    )
+
+    assert response.status_code == 404
+
+
+def test_other_user_cannot_delete_trip(
+    client,
+    auth_headers,
+    second_auth_headers,
+):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    response = client.delete(
+        f"/trips/{trip['id']}",
+        headers=second_auth_headers,
+    )
+
+    assert response.status_code == 404
+
+    response = client.get(
+        f"/trips/{trip['id']}",
         headers=auth_headers,
-        json={
-            "title": "일본 여행 수정",
-            "destination": "도쿄",
-            "start_date": "2026-10-20",
-            "end_date": "2026-10-21",
+    )
+
+    assert response.status_code == 200
+
+
+@patch("backend.services.place.httpx.post")
+def test_search_places_with_other_user_trip_forbidden(
+    mock_post,
+    client,
+    auth_headers,
+    second_auth_headers,
+):
+    trip = create_test_trip(
+        client,
+        auth_headers,
+    )
+
+    response = client.get(
+        "/places/search",
+        headers=second_auth_headers,
+        params={
+            "query": "스타벅스",
+            "trip_id": trip["id"],
         },
     )
-    assert update_response.status_code == 200
 
-    data = update_response.json()
+    assert response.status_code == 404
 
-    assert data["destination"] == "도쿄"
-    assert data["destination_latitude"] is None
-    assert data["destination_longitude"] is None
+    mock_post.assert_not_called()
 
-    assert mock_resolve.call_count == 2
 
-    detail_response = client.get(
-        f"/trips/{trip_id}/detail",
-        headers=auth_headers,
-    )
-
-    assert detail_response.status_code == 200
-    assert detail_response.json()["destination"] == "도쿄"
+# ==========================================
+# 여행 상세 일정 정렬
+# ==========================================
 
 
 def create_day17_trip(client, auth_headers):
-    response = client.post(
-        "/trips",
-        headers=auth_headers,
-        json={
-            "title": "오사카 여행",
-            "destination": "오사카",
-            "start_date": "2026-11-01",
-            "end_date": "2026-11-02",
-        },
+    trip = create_test_trip(
+        client,
+        auth_headers,
+        start_date="2026-11-01",
+        end_date="2026-11-02",
     )
-    assert response.status_code == 201
 
-    trip_id = response.json()["id"]
+    trip_id = trip["id"]
 
-    detail = client.get(
-        f"/trips/{trip_id}/detail",
-        headers=auth_headers,
+    detail = get_trip_detail(
+        client,
+        auth_headers,
+        trip_id,
     )
-    assert detail.status_code == 200
 
-    day_ids = [day["id"] for day in detail.json()["days"]]
+    day_ids = [
+        day["id"]
+        for day in detail["days"]
+    ]
+
     return trip_id, day_ids
 
 
 def create_day17_schedule(
-    client, auth_headers, day_id,
-    title, start_time, end_time, order_index
+    client,
+    auth_headers,
+    day_id,
+    title,
+    start_time,
+    end_time,
+    order_index,
 ):
     response = client.post(
         f"/trip-days/{day_id}/schedules",
@@ -677,79 +990,114 @@ def create_day17_schedule(
             "order_index": order_index,
         },
     )
+
     assert response.status_code == 201
+
     return response.json()
 
-def test_trip_detail_sort_manual_and_time(client, auth_headers):
-    trip_id, day_ids = create_day17_trip(client, auth_headers)
+
+def test_trip_detail_sort_manual_and_time(
+    client,
+    auth_headers,
+):
+    trip_id, day_ids = create_day17_trip(
+        client,
+        auth_headers,
+    )
+
     day_id = day_ids[0]
 
-    create_day17_schedule(
-        client, auth_headers, day_id,
-        "쇼핑", "16:00", "17:00", 0
-    )
-    create_day17_schedule(
-        client, auth_headers, day_id,
-        "오사카성", "09:00", "11:00", 1
-    )
-    create_day17_schedule(
-        client, auth_headers, day_id,
-        "점심", "12:00", "13:00", 2
+    schedules = [
+        ("쇼핑", "16:00", "17:00", 0),
+        ("오사카성", "09:00", "11:00", 1),
+        ("점심", "12:00", "13:00", 2),
+    ]
+
+    for title, start, end, order in schedules:
+        create_day17_schedule(
+            client,
+            auth_headers,
+            day_id,
+            title,
+            start,
+            end,
+            order,
+        )
+
+    manual = get_trip_detail(
+        client,
+        auth_headers,
+        trip_id,
+        sort_by="manual",
     )
 
-    url = f"/trips/{trip_id}/detail"
-
-    manual = client.get(
-        url, headers=auth_headers,
-        params={"sort_by": "manual"}
+    by_time = get_trip_detail(
+        client,
+        auth_headers,
+        trip_id,
+        sort_by="time",
     )
-    by_time = client.get(
-        url, headers=auth_headers,
-        params={"sort_by": "time"}
-    )
-
-    assert manual.status_code == 200
-    assert by_time.status_code == 200
 
     assert [
-        s["title"] for s in manual.json()["days"][0]["schedules"]
+        s["title"]
+        for s in manual["days"][0]["schedules"]
     ] == ["쇼핑", "오사카성", "점심"]
 
     assert [
-        s["title"] for s in by_time.json()["days"][0]["schedules"]
+        s["title"]
+        for s in by_time["days"][0]["schedules"]
     ] == ["오사카성", "점심", "쇼핑"]
 
-def test_trip_detail_sort_time_nulls_last(client, auth_headers):
-    trip_id, day_ids = create_day17_trip(client, auth_headers)
+
+def test_trip_detail_sort_time_nulls_last(
+    client,
+    auth_headers,
+):
+    trip_id, day_ids = create_day17_trip(
+        client,
+        auth_headers,
+    )
+
     day_id = day_ids[0]
 
-    create_day17_schedule(
-        client, auth_headers, day_id,
-        "시간 미정", None, None, 0
-    )
-    create_day17_schedule(
-        client, auth_headers, day_id,
-        "오전 관광", "09:00", "10:00", 1
-    )
-    create_day17_schedule(
-        client, auth_headers, day_id,
-        "오후 관광", "14:00", "15:00", 2
+    schedules = [
+        ("시간 미정", None, None, 0),
+        ("오전 관광", "09:00", "10:00", 1),
+        ("오후 관광", "14:00", "15:00", 2),
+    ]
+
+    for title, start, end, order in schedules:
+        create_day17_schedule(
+            client,
+            auth_headers,
+            day_id,
+            title,
+            start,
+            end,
+            order,
+        )
+
+    detail = get_trip_detail(
+        client,
+        auth_headers,
+        trip_id,
+        sort_by="time",
     )
 
-    response = client.get(
-        f"/trips/{trip_id}/detail",
-        headers=auth_headers,
-        params={"sort_by": "time"},
-    )
-
-    assert response.status_code == 200
     assert [
-        s["title"] for s in response.json()["days"][0]["schedules"]
+        s["title"]
+        for s in detail["days"][0]["schedules"]
     ] == ["오전 관광", "오후 관광", "시간 미정"]
 
 
-def test_trip_detail_sort_invalid_option(client, auth_headers):
-    trip_id, _ = create_day17_trip(client, auth_headers)
+def test_trip_detail_sort_invalid_option(
+    client,
+    auth_headers,
+):
+    trip_id, _ = create_day17_trip(
+        client,
+        auth_headers,
+    )
 
     response = client.get(
         f"/trips/{trip_id}/detail",
@@ -759,25 +1107,42 @@ def test_trip_detail_sort_invalid_option(client, auth_headers):
 
     assert response.status_code == 422
 
-def test_trip_detail_empty_days(client, auth_headers):
-    trip_id, _ = create_day17_trip(client, auth_headers)
 
-    response = client.get(
-        f"/trips/{trip_id}/detail",
-        headers=auth_headers,
-        params={"sort_by": "time"},
+def test_trip_detail_empty_days(
+    client,
+    auth_headers,
+):
+    trip_id, _ = create_day17_trip(
+        client,
+        auth_headers,
     )
 
-    assert response.status_code == 200
+    detail = get_trip_detail(
+        client,
+        auth_headers,
+        trip_id,
+        sort_by="time",
+    )
 
-    days = response.json()["days"]
+    days = detail["days"]
+
     assert len(days) == 2
-    assert all(day["schedules"] == [] for day in days)
+
+    assert all(
+        day["schedules"] == []
+        for day in days
+    )
+
 
 def test_trip_detail_sort_other_user_forbidden(
-    client, auth_headers, second_auth_headers
+    client,
+    auth_headers,
+    second_auth_headers,
 ):
-    trip_id, _ = create_day17_trip(client, auth_headers)
+    trip_id, _ = create_day17_trip(
+        client,
+        auth_headers,
+    )
 
     response = client.get(
         f"/trips/{trip_id}/detail",
