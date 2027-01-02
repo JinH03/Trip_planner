@@ -13661,3 +13661,295 @@ Browser verification:
 - 운영 환경 API Key 제한 검증
 
 현재 구현은 외부 API 데이터 관리 위험을 줄이기 위한 기술적 개선이며, Google Maps Platform의 전체 정책 준수를 보장하는 것은 아니다.
+
+## Day 47 — Frontend UI/UX Refactoring & Accessibility
+
+### 개발 목표
+
+여행 관리 서비스의 사용자 경험과 Frontend 코드의 유지보수성을 개선하기 위해 반복적으로 사용되는 UI 상태를 공통 컴포넌트로 분리하였다.
+
+여행 목록, 여행 상세, 즐겨찾기 페이지에 일관된 상태 처리 구조를 적용하고, 네트워크 오류 및 부분적인 데이터 조회 실패 상황에서도 사용자가 서비스를 이용할 수 있도록 설계하였다.
+
+### 1. 기존 문제점
+
+- 페이지마다 로딩 Spinner와 오류 메시지를 개별적으로 구현
+- 동일한 UI 코드 및 Tailwind CSS 스타일 반복
+- 페이지별 오류 처리 및 재시도 UI의 일관성 부족
+- 최초 데이터 조회와 기존 데이터 재조회 상태의 구분 필요
+- 빈 데이터와 조회 실패 상태의 명확한 구분 필요
+- 모바일 화면 및 키보드 접근성 개선 필요
+
+### 2. 공통 UI 컴포넌트 구현
+
+| Component | Responsibility |
+|---|---|
+| LoadingState | 데이터 조회 및 작업 진행 상태 표시 |
+| Skeleton | 실제 콘텐츠를 대신하는 로딩 Placeholder |
+| ErrorState | 오류 메시지 및 재시도 인터페이스 제공 |
+| EmptyState | 데이터가 없는 상태와 다음 사용자 행동 안내 |
+| StatusMessage | 성공, 정보, 경고, 오류 메시지 표시 |
+| TripListSkeleton | 여행 목록 전용 Skeleton UI 구성 |
+
+공통 컴포넌트는 TypeScript Props를 통해 설정할 수 있도록 구현하였다.
+
+각 페이지는 API 호출과 비즈니스 상태를 관리하고, 공통 UI 컴포넌트는 전달받은 상태를 화면에 표현하도록 책임을 분리하였다.
+
+### 3. Frontend UI Architecture
+
+```mermaid
+flowchart TD
+    A[TripList] --> D[Shared UI Components]
+    B[TripDetail] --> D
+    C[FavoriteList] --> D
+
+    D --> E[LoadingState]
+    D --> F[Skeleton]
+    D --> G[ErrorState]
+    D --> H[EmptyState]
+    D --> I[StatusMessage]
+
+    A --> J[Trip API]
+    B --> J
+    C --> K[FavoriteContext]
+    C --> L[useFavoriteSearch]
+
+    J --> M[API Client]
+    K --> M
+    L --> M
+
+    M --> N[FastAPI Backend]
+```
+
+공통 UI 컴포넌트가 API 또는 전역 상태에 직접 의존하지 않도록 설계하여 재사용성과 유지보수성을 확보하였다.
+
+### 4. Loading & Skeleton UI
+
+기존 Spinner 중심의 로딩 화면을 개선하기 위해 여행 목록에 Skeleton UI를 적용하였다.
+
+- 실제 여행 카드와 유사한 Placeholder 구조
+- 반응형 Grid 레이아웃
+- 로딩 상태에 대한 화면 낭독기 안내
+- 장식용 Skeleton 요소의 접근성 트리 제외
+- 사용자 애니메이션 감소 설정 지원
+
+Skeleton UI를 통해 콘텐츠가 표시될 공간을 미리 확보하고, 체감 로딩 경험과 레이아웃 안정성을 개선하는 방향으로 설계하였다.
+
+실제 CLS 개선 수치는 추후 성능 측정을 통해 검증할 예정이다.
+
+### 5. API Error Handling
+
+공통 API 오류 처리 유틸리티를 구현하여 HTTP 상태 코드 및 네트워크 오류를 사용자 친화적인 메시지로 변환하였다.
+
+| HTTP Status | Error Handling |
+|---|---|
+| 400 | 잘못된 요청 안내 |
+| 401 | 인증 정보 만료 또는 로그인 필요 |
+| 403 | 접근 권한 부족 |
+| 404 | 요청한 데이터 없음 |
+| 409 | 데이터 상태 충돌 |
+| 422 | 입력값 검증 실패 |
+| 429 | 요청 횟수 제한 |
+| 500 | 서버 내부 오류 |
+| 502 / 503 / 504 | 서비스 연결 오류 |
+
+TimeoutError, AbortError 및 네트워크 요청 과정에서 발생할 수 있는 TypeError에 대한 메시지 처리도 추가하였다.
+
+ErrorState는 오류 표시와 재시도 인터페이스를 담당하며, 실제 API 재호출은 상위 컴포넌트에서 관리한다.
+
+자동 재시도는 도입하지 않았으며, 기존 인증 처리 및 도메인별 오류 처리 로직을 유지하였다.
+
+### 6. UI State Management
+
+최초 조회, 정상 조회, 빈 데이터, 오류, 재조회 상태를 구분하여 처리하도록 개선하였다.
+
+```mermaid
+flowchart TD
+    A[Initial Request] --> B[Loading]
+    B --> C{Request Success?}
+
+    C -->|Yes| D{Data Exists?}
+    C -->|No| E[ErrorState]
+
+    D -->|Yes| F[Content]
+    D -->|No| G[EmptyState]
+
+    E -->|Manual Retry| B
+
+    F --> H[Refreshing]
+    H --> I{Refresh Success?}
+
+    I -->|Yes| F
+    I -->|No| J[Existing Data and Error Message]
+
+    J -->|Manual Retry| H
+```
+
+| State | UI Strategy |
+|---|---|
+| Initial Loading | LoadingState 또는 Skeleton |
+| Success | 실제 콘텐츠 렌더링 |
+| Empty | EmptyState 및 사용자 행동 안내 |
+| Error | ErrorState 및 수동 재시도 |
+| Refreshing | 기존 데이터 유지 및 진행 상태 표시 |
+| Partial Failure | 확인 가능한 결과 유지 및 경고 표시 |
+
+기존 상태에서 계산 가능한 값은 별도의 State로 저장하지 않고 Derived State를 활용하였다.
+
+### 7. TripList Refactoring
+
+여행 목록 페이지에 공통 UI 컴포넌트를 적용하였다.
+
+- 여행 목록 최초 조회 시 Skeleton 표시
+- API 요청 실패 시 ErrorState 표시
+- 여행 데이터가 없는 경우 EmptyState 표시
+- 여행 생성 성공 시 StatusMessage 표시
+- 오류 발생 후 수동 재시도 지원
+- 기존 여행 생성 및 상세 페이지 이동 기능 유지
+
+### 8. TripDetail Refactoring
+
+여행 상세 페이지의 최초 조회와 기존 데이터 재조회 상태를 구분하였다.
+
+여행 수정 또는 일정 변경 이후 최신 데이터를 조회하는 동안 기존 여행 정보를 유지하도록 구성하였다.
+
+일반적인 재조회 실패 상황에서는 마지막으로 조회한 데이터와 오류 메시지를 함께 표시하고, 데이터 정합성을 위해 일부 변경 작업을 제한하였다.
+
+여행 데이터가 존재하지 않거나 접근할 수 없는 경우에 대한 기존 404 처리 로직은 유지하였다.
+
+### 9. FavoriteList Refactoring
+
+즐겨찾기 페이지에 공통 UI 상태 처리 구조를 적용하였다.
+
+- 최초 로딩과 기존 목록 재조회 구분
+- 즐겨찾기 추가 및 삭제 진행 상태 표시
+- 저장된 장소가 없는 상태와 검색 결과가 없는 상태 구분
+- 검색어 초기화 기능 제공
+- 즐겨찾기 목록 조회 오류 및 재시도 지원
+- 기존 FavoriteContext 및 Custom Hook 재사용
+
+Google 장소 정보의 실시간 조회 과정에서 일부 요청이 실패할 수 있으므로 Partial Failure 처리 구조를 유지하였다.
+
+전체 장소 정보 조회가 완료되지 않더라도 정상적으로 확인된 검색 결과는 유지하고, 조회 실패 개수와 재시도 인터페이스를 제공한다.
+
+### 10. Responsive Design
+
+Tailwind CSS의 Mobile First 방식을 활용하여 화면 크기에 따른 레이아웃을 구성하였다.
+
+| Viewport | Card Layout |
+|---|---|
+| Below 640px | 1 Column |
+| 640px – 1023px | 2 Columns |
+| 1024px and above | 3 Columns |
+
+여행 목록과 즐겨찾기 목록에 반응형 Grid를 적용하고, 버튼 배치 및 긴 텍스트로 인한 Overflow 가능성을 고려하였다.
+
+### 11. Accessibility Improvements
+
+접근성을 고려한 Semantic HTML 및 WAI-ARIA 속성을 적용하였다.
+
+- role="status"를 활용한 상태 메시지
+- role="alert"를 활용한 오류 메시지
+- aria-live를 활용한 동적 상태 안내
+- aria-hidden을 활용한 장식용 요소 제외
+- aria-busy를 활용한 데이터 갱신 상태 표시
+- aria-label을 활용한 아이콘 버튼의 접근 가능한 이름 제공
+- 검색창과 Label 연결
+- focus-visible을 활용한 키보드 포커스 표시
+- prefers-reduced-motion을 고려한 애니메이션
+- EmptyState의 headingLevel Props를 활용한 제목 계층 구성
+
+접근성 속성 적용만으로 WCAG 준수를 보장하지 않으므로 실제 키보드 탐색, 화면 낭독기 및 색상 대비 검증이 추가로 필요하다.
+
+### 12. Technical Decisions
+
+#### Component Composition
+
+공통 UI 컴포넌트에 필요한 메시지, 아이콘, 버튼 및 Callback을 Props로 전달하도록 설계하였다.
+
+EmptyState와 StatusMessage의 action Props를 통해 각 페이지에서 필요한 사용자 행동을 유연하게 구성할 수 있도록 하였다.
+
+#### Separation of Concerns
+
+API 호출 및 비즈니스 상태 관리와 UI 표현의 책임을 분리하였다.
+
+공통 UI 컴포넌트는 직접 API를 호출하지 않으며, 상위 컴포넌트가 상태 및 재시도 동작을 제어한다.
+
+#### Graceful Degradation
+
+일부 데이터 조회가 실패하더라도 정상적으로 조회된 데이터를 활용할 수 있도록 구성하였다.
+
+특히 여행 상세 재조회 및 즐겨찾기 장소 검색 과정에서 기존 데이터 또는 확인 가능한 결과를 유지하도록 설계하였다.
+
+#### Dependency Management
+
+새로운 외부 UI 라이브러리를 추가하지 않고 기존 React, TypeScript, Tailwind CSS 환경을 활용하였다.
+
+Backend API, PostgreSQL Schema, Redis 및 지도 Feature Flag는 변경하지 않았다.
+
+### 13. Testing & Verification
+
+다음 검증 절차를 통해 기존 기능에 대한 회귀 테스트를 수행할 수 있도록 구성하였다.
+
+```bash
+# Frontend
+cd frontend
+
+npm run lint
+npx next typegen
+npx tsc --noEmit
+npm run build
+```
+
+```bash
+# Backend — Project Root
+python -m compileall -q backend
+python -m pytest -q
+```
+
+검증 대상:
+
+- Authentication 및 Protected Route
+- Trip CRUD
+- Schedule CRUD 및 일정 충돌 검사
+- Favorite 추가, 삭제 및 검색
+- Google 장소 조회 및 출처 표시
+- Loading, Error, Empty, Success 상태
+- 네트워크 장애 및 재시도
+- 부분 조회 실패 처리
+- 모바일 반응형 레이아웃
+- 키보드 및 화면 낭독기 접근성
+- Production Build 및 Smoke Test
+
+실제 테스트 결과 및 Lighthouse 측정값은 검증 완료 후 기록한다.
+
+### 14. Known Limitations & Future Improvements
+
+- Frontend 컴포넌트 자동화 테스트 추가 필요
+- 실제 Skeleton 및 콘텐츠 간 레이아웃 이동 측정 필요
+- Lighthouse 성능 Baseline 확보 및 비교 필요
+- 동적 Live Region의 화면 낭독기 호환성 검증 필요
+- 오류 및 알림 제거 이후 포커스 복원 개선 필요
+- Google 장소 조회 요청의 추가적인 최적화 필요
+- 기존 Google Maps 정책 및 출처 표시 관련 검증 과제 유지
+
+### 15. Technologies
+
+- Next.js
+- React
+- TypeScript
+- Tailwind CSS
+- React Context API
+- Custom Hooks
+- WAI-ARIA
+- Semantic HTML
+- Responsive Web Design
+- ESLint
+- Lighthouse
+
+### Day 47 Summary
+
+공통 UI 컴포넌트와 API 오류 처리 유틸리티를 도입하여 Frontend의 상태 표현 구조를 표준화하였다.
+
+여행 목록, 여행 상세, 즐겨찾기 페이지에 일관된 사용자 경험을 제공하고, 네트워크 장애 및 부분 조회 실패 상황에서 복구 가능한 UI 구조를 설계하였다.
+
+이를 통해 기능 구현 중심의 Frontend에서 재사용성, 유지보수성, 접근성 및 장애 대응을 고려하는 Frontend 아키텍처로 발전시켰다.

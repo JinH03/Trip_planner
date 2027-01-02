@@ -1,23 +1,38 @@
 "use client";
-import TripDetailMap from "@/components/TripDetailMap";
+
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import TripEditForm from "@/components/TripEditForm";
 import TripDeleteButton from "@/components/TripDeleteButton";
 import TripDayCard from "@/components/TripDayCard";
+import TripDetailMap from "@/components/TripDetailMap";
+
+import LoadingState from "@/components/ui/LoadingState";
+import ErrorState from "@/components/ui/ErrorState";
+import EmptyState from "@/components/ui/EmptyState";
+import StatusMessage from "@/components/ui/StatusMessage";
 
 import { getTripDetail } from "@/lib/trip";
 import { ApiError } from "@/lib/api";
 
-import type {
-  TripDetailResponse,
-} from "@/types/trip";
+import {
+  getApiErrorMessage,
+  isRetryableError,
+} from "@/utils/error";
+
+import type { TripDetailResponse } from "@/types/trip";
+
 const TRIP_MAP_ENABLED =
-  process.env.NEXT_PUBLIC_TRIP_MAP_ENABLED ===
-  "true";
+  process.env.NEXT_PUBLIC_TRIP_MAP_ENABLED === "true";
+
 interface TripDetailProps {
   tripId: number;
+}
+
+interface TripDetailError {
+  message: string;
+  retryable: boolean;
 }
 
 function formatDate(date: string): string {
@@ -28,10 +43,11 @@ function getTripDuration(
   startDate: string,
   endDate: string,
 ): number {
+  const start = Date.parse(startDate);
+  const end = Date.parse(endDate);
+
   return Math.round(
-    (Date.parse(endDate) -
-      Date.parse(startDate)) /
-      86400000,
+    (end - start) / 86_400_000,
   ) + 1;
 }
 
@@ -48,7 +64,7 @@ export default function TripDetail({
     useState(false);
 
   const [error, setError] =
-    useState("");
+    useState<TripDetailError | null>(null);
 
   const [retryCount, setRetryCount] =
     useState(0);
@@ -69,43 +85,60 @@ export default function TripDetail({
     activeDayId !== null;
 
   const isTripBusy =
+    loading ||
+    refreshing ||
     isEditing ||
     isDeleting ||
-    refreshing ||
     isScheduleBusy ||
-    Boolean(error);
+    error !== null;
 
   useEffect(() => {
     let cancelled = false;
 
     async function loadTrip() {
       try {
-        const data = await getTripDetail(tripId);
+        const data =
+          await getTripDetail(tripId);
 
-        if (!cancelled) {
-          setTrip(data);
-          setError("");
+        if (cancelled) {
+          return;
         }
+
+        setTrip(data);
+        setError(null);
       } catch (err) {
         if (cancelled) {
           return;
         }
 
-        if (err instanceof ApiError) {
-          if (err.status === 404) {
-            setTrip(null);
+        if (
+          err instanceof ApiError &&
+          [401, 403, 404].includes(err.status)
+        ) {
+          setTrip(null);
+          setSuccess("");
+          setIsEditing(false);
 
-            setError(
-              "여행을 찾을 수 없거나 접근 권한이 없습니다.",
-            );
-          } else {
-            setError(err.message);
-          }
-        } else {
-          setError(
-            "여행 정보를 불러오지 못했습니다. 서버 연결을 확인해 주세요.",
-          );
+          setError({
+            message:
+              err.status === 404
+                ? "여행이 존재하지 않거나 접근 권한이 없습니다."
+                : getApiErrorMessage(err),
+
+            retryable: false,
+          });
+
+          return;
         }
+
+        setError({
+          message: getApiErrorMessage(
+            err,
+            "여행 정보를 불러오지 못했습니다. 서버 연결을 확인해 주세요.",
+          ),
+
+          retryable: isRetryableError(err),
+        });
       } finally {
         if (!cancelled) {
           setLoading(false);
@@ -122,7 +155,11 @@ export default function TripDetail({
   }, [tripId, retryCount]);
 
   function handleRetry() {
-    setError("");
+    if (loading || refreshing) {
+      return;
+    }
+
+    setError(null);
 
     if (trip) {
       setRefreshing(true);
@@ -135,24 +172,6 @@ export default function TripDetail({
     );
   }
 
-  function handleUpdated() {
-    setIsEditing(false);
-
-    setSuccess(
-      "여행 정보가 성공적으로 수정되었습니다.",
-    );
-
-    handleRetry();
-  }
-
-  function handleScheduleChanged() {
-    setSuccess(
-      "여행 일정이 성공적으로 반영되었습니다.",
-    );
-
-    handleRetry();
-  }
-
   function handleEdit() {
     if (isTripBusy) {
       return;
@@ -160,6 +179,24 @@ export default function TripDetail({
 
     setSuccess("");
     setIsEditing(true);
+  }
+
+  function handleUpdated() {
+    setIsEditing(false);
+
+    setSuccess(
+      "여행 정보가 수정되었습니다.",
+    );
+
+    handleRetry();
+  }
+
+  function handleScheduleChanged() {
+    setSuccess(
+      "여행 일정이 변경되었습니다.",
+    );
+
+    handleRetry();
   }
 
   function handleDayBusyChange(
@@ -172,13 +209,15 @@ export default function TripDetail({
       setActiveDayId(
         (previous) => previous ?? dayId,
       );
-    } else {
-      setActiveDayId((previous) =>
-        previous === dayId
-          ? null
-          : previous,
-      );
+
+      return;
     }
+
+    setActiveDayId((previous) =>
+      previous === dayId
+        ? null
+        : previous,
+    );
   }
 
   const duration = trip
@@ -189,83 +228,105 @@ export default function TripDetail({
     : 0;
 
   return (
-    <section className="mx-auto max-w-5xl px-6 py-12">
+    <section
+      className="
+        mx-auto w-full max-w-5xl
+        px-4 py-8
+        sm:px-6 sm:py-12
+        lg:px-8
+      "
+    >
+      {/* Back Link */}
       <Link
         href="/trips"
-        className="mb-6 inline-flex text-sm font-medium text-slate-500 transition hover:text-blue-600"
+        className="
+          mb-6 inline-flex min-h-11
+          items-center rounded-md
+          text-sm font-semibold
+          text-blue-600
+          hover:text-blue-700
+          focus-visible:outline-2
+          focus-visible:outline-offset-2
+          focus-visible:outline-blue-600
+        "
       >
-        ← 내 여행 목록으로
+        ← 내 여행으로 돌아가기
       </Link>
 
+      {/* Success Message */}
       {success && !error && (
-        <div
-          role="status"
-          className="mb-6 rounded-lg border border-green-200 bg-green-50 p-4 text-sm font-medium text-green-700"
-        >
-          {success}
-        </div>
+        <StatusMessage
+          variant="success"
+          message={success}
+          onDismiss={() => setSuccess("")}
+          className="mb-6"
+        />
       )}
 
+      {/* Refreshing State */}
       {refreshing && (
-        <div
-          role="status"
-          className="mb-6 flex items-center gap-3 rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm font-medium text-blue-700"
-        >
-          <div className="h-5 w-5 animate-spin rounded-full border-2 border-blue-200 border-t-blue-600" />
-
-          최신 여행 정보를 불러오고 있습니다...
-        </div>
+        <StatusMessage
+          variant="info"
+          message="최신 여행 정보를 불러오고 있습니다..."
+          loading
+          className="mb-6"
+        />
       )}
 
+      {/* Error State */}
       {error && (
-        <div className="mb-6 rounded-xl border border-red-200 bg-red-50 p-5">
-          <p
-            role="alert"
-            className="font-medium text-red-700"
-          >
-            {error}
-          </p>
-
-          {trip && (
-            <p className="mt-2 text-sm text-red-600">
-              현재 표시된 정보가 최신 상태가 아닐 수
-              있습니다. 다시 조회해 주세요.
-            </p>
-          )}
-
-          <button
-            type="button"
-            onClick={handleRetry}
-            disabled={loading || refreshing}
-            className="mt-4 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
-          >
-            다시 시도
-          </button>
-        </div>
+        <ErrorState
+          title="여행 정보 조회 실패"
+          message={error.message}
+          layout={trip ? "inline" : "block"}
+          description={
+            trip
+              ? "현재 표시된 정보가 최신 상태가 아닐 수 있습니다. 정보를 다시 불러오기 전까지 변경 작업이 제한됩니다."
+              : undefined
+          }
+          onRetry={
+            error.retryable || trip
+              ? handleRetry
+              : undefined
+          }
+          retrying={loading || refreshing}
+          className="mb-6"
+        />
       )}
 
+      {/* Initial Loading */}
       {loading ? (
-        <div
-          role="status"
-          className="py-20 text-center"
-        >
-          <div className="mx-auto mb-4 h-10 w-10 animate-spin rounded-full border-4 border-slate-200 border-t-blue-600" />
-
-          <p className="text-slate-500">
-            여행 정보를 불러오고 있습니다...
-          </p>
-        </div>
+        <LoadingState
+          message="여행 정보를 불러오는 중입니다..."
+          size="lg"
+          className="min-h-64"
+        />
       ) : trip ? (
         <>
+          {/* Trip Information */}
           {isEditing ? (
             <TripEditForm
               trip={trip}
               onUpdated={handleUpdated}
-              onCancel={() => setIsEditing(false)}
+              onCancel={() =>
+                setIsEditing(false)
+              }
             />
           ) : (
-            <article className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
-              <div className="flex flex-wrap items-center justify-between gap-4">
+            <article
+              className="
+                rounded-2xl
+                border border-slate-200
+                bg-white p-5 shadow-sm
+                sm:p-8
+              "
+            >
+              <div
+                className="
+                  flex items-center
+                  justify-between gap-4
+                "
+              >
                 <span
                   aria-hidden="true"
                   className="text-4xl"
@@ -273,37 +334,84 @@ export default function TripDetail({
                   ✈️
                 </span>
 
-                <span className="rounded-full bg-blue-50 px-4 py-2 text-sm font-semibold text-blue-700">
-                  {duration === 1
-                    ? "당일 여행"
-                    : `${duration - 1}박 ${duration}일`}
+                <span
+                  className="
+                    shrink-0 rounded-full
+                    bg-blue-50 px-4 py-2
+                    text-sm font-semibold
+                    text-blue-700
+                  "
+                >
+                  {duration > 1
+                    ? `${duration - 1}박 ${duration}일`
+                    : "당일 여행"}
                 </span>
               </div>
 
-              <h1 className="mt-5 break-words text-3xl font-bold text-slate-900">
+              <h1
+                className="
+                  mt-5 break-words
+                  text-2xl font-bold
+                  text-slate-900
+                  sm:text-3xl
+                "
+              >
                 {trip.title}
               </h1>
 
-              <div className="mt-5 space-y-3 text-slate-600">
+              <div
+                className="
+                  mt-4 space-y-3
+                  text-sm text-slate-600
+                  sm:text-base
+                "
+              >
                 <p className="break-words">
-                  📍 {trip.destination}
+                  <span aria-hidden="true">
+                    📍
+                  </span>{" "}
+                  {trip.destination}
                 </p>
 
                 <p>
-                  📅 {formatDate(trip.start_date)}
+                  <span aria-hidden="true">
+                    📅
+                  </span>{" "}
+                  {formatDate(trip.start_date)}
                   {" ~ "}
                   {formatDate(trip.end_date)}
                 </p>
               </div>
 
-              <div className="mt-6 space-y-4 border-t border-slate-100 pt-5">
+              {/* Trip Actions */}
+              <div
+                className="
+                  mt-6 flex flex-wrap
+                  items-center gap-3
+                  border-t border-slate-100
+                  pt-6
+                "
+              >
                 <button
                   type="button"
                   onClick={handleEdit}
                   disabled={isTripBusy}
-                  className="rounded-lg bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="
+                    inline-flex min-h-11
+                    items-center justify-center
+                    rounded-lg bg-blue-600
+                    px-5 py-2.5
+                    text-sm font-semibold
+                    text-white transition
+                    hover:bg-blue-700
+                    focus-visible:outline-2
+                    focus-visible:outline-offset-2
+                    focus-visible:outline-blue-600
+                    disabled:cursor-not-allowed
+                    disabled:opacity-50
+                  "
                 >
-                  ✏️ 여행 수정
+                  여행 수정
                 </button>
 
                 <TripDeleteButton
@@ -312,45 +420,75 @@ export default function TripDetail({
                   disabled={
                     isScheduleBusy ||
                     refreshing ||
-                    Boolean(error)
+                    error !== null
                   }
-                  onDeletingChange={setIsDeleting}
+                  onDeletingChange={
+                    setIsDeleting
+                  }
                 />
               </div>
 
               {isScheduleBusy && (
-                <p className="mt-4 text-sm text-slate-500">
-                  일정 작업을 완료하거나 취소한 후
-                  여행 정보를 변경할 수 있습니다.
+                <p
+                  role="status"
+                  className="
+                    mt-4 text-sm
+                    text-slate-500
+                  "
+                >
+                  일정 변경 작업이 진행 중입니다.
                 </p>
               )}
             </article>
           )}
+
+          {/* Trip Map */}
           {TRIP_MAP_ENABLED && (
             <TripDetailMap trip={trip} />
           )}
+
+          {/* Trip Schedule */}
           <section
             aria-busy={refreshing}
             className="mt-10"
           >
-            <div className="mb-6 flex items-center justify-between">
-              <h2 className="text-2xl font-bold text-slate-900">
+            <header
+              className="
+                mb-6 flex flex-wrap
+                items-center
+                justify-between gap-3
+              "
+            >
+              <h2
+                className="
+                  text-xl font-bold
+                  text-slate-900
+                  sm:text-2xl
+                "
+              >
                 여행 일정
               </h2>
 
-              <span className="text-sm text-slate-500">
+              <span
+                className="
+                  text-sm
+                  text-slate-500
+                "
+              >
                 전체 {trip.days.length}일
               </span>
-            </div>
+            </header>
 
             {trip.days.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center">
-                <p className="text-slate-500">
-                  등록된 여행 날짜가 없습니다.
-                </p>
-              </div>
+              <EmptyState
+                title="등록된 여행 날짜가 없습니다."
+                description="여행 날짜 정보를 확인해 주세요."
+                icon="📅"
+                size="sm"
+                headingLevel={3}
+              />
             ) : (
-              <div className="space-y-5">
+              <div className="space-y-6">
                 {trip.days.map((day) => (
                   <TripDayCard
                     key={day.id}
@@ -368,7 +506,7 @@ export default function TripDetail({
                       isEditing ||
                       isDeleting ||
                       refreshing ||
-                      Boolean(error) ||
+                      error !== null ||
                       (
                         activeDayId !== null &&
                         activeDayId !== day.id
